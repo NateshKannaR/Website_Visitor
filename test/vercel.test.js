@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { JSDOM } from 'jsdom';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { createPlatform } from '../backend/server.js';
@@ -15,6 +18,7 @@ test('createVercelConfig resolves production origin and decodes Vercel geo heade
     JWT_SECRET: 's'.repeat(32),
     VERCEL_PROJECT_PRODUCTION_URL: 'websitevisitor.vercel.app',
     VERCEL_URL: 'websitevisitor-git-main.vercel.app',
+    CRON_SECRET: 'cron-secret',
   });
   assert.equal(cfg.publicUrl, 'https://websitevisitor.vercel.app');
   assert.deepEqual(cfg.allowedOrigins, [
@@ -22,20 +26,47 @@ test('createVercelConfig resolves production origin and decodes Vercel geo heade
     'https://websitevisitor.vercel.app',
   ]);
   assert.equal(cfg.trustProxy, 1);
+  assert.equal(cfg.telegramTimezone, 'Asia/Kolkata');
+  assert.equal(cfg.cronSecret, 'cron-secret');
   assert.equal(cfg.serverless, true);
   assert.deepEqual(
     vercelGeoLookup('1.2.3.4', {
       headers: {
         'x-vercel-ip-country': 'IN',
         'x-vercel-ip-country-region': 'TN',
-        'x-vercel-ip-city': 'Chennai%20City',
+        'x-vercel-ip-city': 'Coimbatore%20City',
       },
     }),
-    { country: 'IN', region: 'TN', city: 'Chennai City' },
+    { country: 'IN', region: 'TN', city: 'Coimbatore City' },
   );
 });
 
-test('serverless mode uses Telegram webhooks and delivers alerts immediately on /api/track', { timeout: 120_000 }, async t => {
+test('tracker.js extracts allowlisted UTM parameters while keeping arbitrary query strings stripped', async t => {
+  const code = await readFile(new URL('../tracker/tracker.js', import.meta.url), 'utf8');
+  const dom = new JSDOM('<!doctype html><title>Portfolio</title>', {
+    url: 'https://publisher.example.test/?utm_source=linkedin&utm_medium=profile&utm_campaign=hire2026&secret_token=dropme',
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+  });
+  t.after(() => dom.window.close());
+  const payloads = [];
+  const script = dom.window.document.createElement('script');
+  script.src = 'https://observatory.example.test/tracker.js';
+  script.dataset.websiteId = randomUUID();
+  Object.defineProperty(dom.window.document, 'currentScript', { value: script });
+  dom.window.fetch = async (_url, options) => {
+    payloads.push(JSON.parse(options.body));
+    return { ok: true, status: 204 };
+  };
+  dom.window.eval(code);
+  await delay(10);
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].url, 'https://publisher.example.test/');
+  assert.deepEqual(payloads[0].utm, { source: 'linkedin', medium: 'profile', campaign: 'hire2026' });
+  assert.equal(JSON.stringify(payloads[0]).includes('dropme'), false);
+});
+
+test('serverless mode handles Telegram webhooks, UTM attribution, IST formatting, /mute, engaged alerts, and daily digest', { timeout: 120_000 }, async t => {
   const mongo = process.env.TEST_MONGODB_URI ? null : await MongoMemoryServer.create();
   const mongoUri = mongo?.getUri() || process.env.TEST_MONGODB_URI;
   const sent = [];
@@ -46,6 +77,7 @@ test('serverless mode uses Telegram webhooks and delivers alerts immediately on 
   const token = '123456789:' + 'a'.repeat(38);
   const publicUrl = 'https://observatory.example.test';
   const portfolioOrigin = 'https://publisher.example.test';
+  const cronSecret = 'test-cron-secret-value';
 
   const { app, server } = await createPlatform({
     mongoUri,
@@ -53,6 +85,8 @@ test('serverless mode uses Telegram webhooks and delivers alerts immediately on 
     secret: 'serverless-test-secret-with-at-least-32-bytes',
     registrationKey: 'serverless-invite-key',
     telegramKey: 'cd'.repeat(32),
+    telegramTimezone: 'Asia/Kolkata',
+    cronSecret,
     serverless: true,
     geoLookup: vercelGeoLookup,
     async telegramRequest(credential, method, payload) {
@@ -144,14 +178,104 @@ test('serverless mode uses Telegram webhooks and delivers alerts immediately on 
   assert.equal(sent.length, 1);
   assert.match(sent[0].text, /connected to this private chat/);
 
+  const visitorId = randomUUID();
+  const session1 = randomUUID();
+  const view1 = randomUUID();
+  const trackHeaders = {
+    'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+    'x-vercel-ip-country': 'IN',
+    'x-vercel-ip-city': 'Coimbatore',
+  };
   const trackRes = await call('/api/track', {
     method: 'POST',
     origin: portfolioOrigin,
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
-      'x-vercel-ip-country': 'India',
-      'x-vercel-ip-city': 'Bengaluru',
+    headers: trackHeaders,
+    body: {
+      type: 'page',
+      websiteId: trackingId,
+      visitorId,
+      sessionId: session1,
+      viewId: view1,
+      url: portfolioOrigin + '/',
+      title: 'Natesh Portfolio',
+      utm: { source: 'linkedin', medium: 'bio', campaign: 'hire2026' },
     },
+  });
+  assert.equal(trackRes.status, 204);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /New visitor/);
+  assert.match(sent[1].text, /Coimbatore, India · Desktop · Chrome \(Linux\)/);
+  assert.match(sent[1].text, /Referrer — linkedin/);
+  assert.match(sent[1].text, /Campaign — bio \/ hire2026/);
+  assert.match(sent[1].text, / IST$/);
+  assert.equal(await Page.countDocuments({ telegramQueue: { $exists: true } }), 0);
+
+  // Simulate 75s elapsed on first view and send heartbeat -> triggers Engaged visitor (1m+) once
+  await Page.updateOne(
+    { viewId: view1 },
+    { enteredAt: new Date(Date.now() - 75_000), lastActivity: new Date(Date.now() - 15_000) },
+  );
+  assert.equal((await call('/api/track', {
+    method: 'POST',
+    origin: portfolioOrigin,
+    headers: trackHeaders,
+    body: { type: 'heartbeat', websiteId: trackingId, visitorId, sessionId: session1, viewId: view1 },
+  })).status, 204);
+  assert.equal(sent.length, 3);
+  assert.match(sent[2].text, /Engaged visitor \(1m\+\)/);
+
+  // Repeated heartbeat in same session does not duplicate Engaged signal
+  await Page.updateOne({ viewId: view1 }, { lastActivity: new Date(Date.now() - 15_000) });
+  assert.equal((await call('/api/track', {
+    method: 'POST',
+    origin: portfolioOrigin,
+    headers: trackHeaders,
+    body: { type: 'heartbeat', websiteId: trackingId, visitorId, sessionId: session1, viewId: view1 },
+  })).status, 204);
+  assert.equal(sent.length, 3);
+
+  // Check 3rd session frequent returning signal
+  for (const sessionId of [randomUUID(), randomUUID()]) {
+    await call('/api/track', {
+      method: 'POST',
+      origin: portfolioOrigin,
+      headers: trackHeaders,
+      body: {
+        type: 'page',
+        websiteId: trackingId,
+        visitorId,
+        sessionId,
+        viewId: randomUUID(),
+        url: portfolioOrigin + '/',
+        utm: { source: 'resume' },
+      },
+    });
+  }
+  assert.equal(sent.length, 5);
+  assert.match(sent[4].text, /\(returning\) · Frequent \(3 visits\)/);
+  assert.match(sent[4].text, /Referrer — resume/);
+
+  // Analytics breakdowns include campaigns and readable India country name
+  const stats = (await call(`/api/websites/${trackingId}/analytics?unit=day`, { cookie })).json;
+  assert.equal(stats.breakdowns.countries[0].name, 'India');
+  assert.ok(stats.breakdowns.campaigns.some(item => item.name === 'linkedin / bio / hire2026'));
+
+  // Bot commands: /today, /referrers, /mute 2h, /unmute
+  assert.equal((await sendWebhook('/today')).status, 200);
+  assert.match(sent.at(-1).text, /Today's summary/);
+  assert.match(sent.at(-1).text, /India \(3\)/);
+
+  assert.equal((await sendWebhook('/referrers')).status, 200);
+  assert.match(sent.at(-1).text, /Top sources today \(IST\)/);
+  assert.match(sent.at(-1).text, /linkedin \(bio \/ hire2026\)/);
+
+  assert.equal((await sendWebhook('/mute 2h')).status, 200);
+  assert.match(sent.at(-1).text, /alerts muted/i);
+  const countWhileMuted = sent.length;
+  await call('/api/track', {
+    method: 'POST',
+    origin: portfolioOrigin,
+    headers: trackHeaders,
     body: {
       type: 'page',
       websiteId: trackingId,
@@ -159,20 +283,29 @@ test('serverless mode uses Telegram webhooks and delivers alerts immediately on 
       sessionId: randomUUID(),
       viewId: randomUUID(),
       url: portfolioOrigin + '/',
-      title: 'Natesh Portfolio',
-      referrer: 'https://github.com/NateshKannaR',
     },
   });
-  assert.equal(trackRes.status, 204);
-  assert.equal(sent.length, 2);
-  assert.match(sent[1].text, /New visitor/);
-  assert.match(sent[1].text, /Portfolio/);
-  assert.match(sent[1].text, /Bengaluru, India/);
-  assert.equal(await Page.countDocuments({ telegramQueue: { $exists: true } }), 0);
+  assert.equal(sent.length, countWhileMuted);
 
-  assert.equal((await sendWebhook('/live')).status, 200);
-  assert.equal(sent.length, 3);
-  assert.match(sent[2].text, /Active visitors \(last minute\) — 1/);
+  assert.equal((await sendWebhook('/unmute')).status, 200);
+  assert.match(sent.at(-1).text, /Visitor alerts resumed/);
+
+  // Daily digest cron endpoint requires Bearer CRON_SECRET and sends once per day
+  assert.equal((await call('/api/cron/digest', { origin: null })).status, 401);
+  const digest1 = await call('/api/cron/digest', {
+    origin: null,
+    headers: { Authorization: `Bearer ${cronSecret}` },
+  });
+  assert.equal(digest1.status, 200);
+  assert.equal(digest1.json.sent, 1);
+  assert.match(sent.at(-1).text, /digest/i);
+
+  const digest2 = await call('/api/cron/digest', {
+    origin: null,
+    headers: { Authorization: `Bearer ${cronSecret}` },
+  });
+  assert.equal(digest2.status, 200);
+  assert.equal(digest2.json.sent, 0);
 
   assert.equal((await call('/api/telegram', { method: 'DELETE', cookie })).status, 204);
   assert.equal(webhookDeleted, true);

@@ -3,6 +3,17 @@ import { Page } from '../database/models.js';
 export const ACTIVE_MS = 60_000;
 export const SESSION_MS = 30 * 60_000;
 
+const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
+
+export function countryLabel(value) {
+  if (!value || typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (/^[A-Za-z]{2}$/.test(trimmed)) {
+    try { return regionNames.of(trimmed.toUpperCase()) || trimmed; } catch {}
+  }
+  return trimmed;
+}
+
 const top = (field) => [
   { $group: { _id: field, count: { $sum: 1 } } },
   { $sort: { count: -1, _id: 1 } }, { $limit: 10 },
@@ -38,19 +49,32 @@ export async function analytics(site, from, to, unit) {
         { $group: { _id: '$_id.bucket', count: { $sum: 1 } } },
         { $sort: { _id: 1 } },
       ],
+      campaigns: [
+        { $match: { $or: [
+          { utmSource: { $exists: true } }, { utmMedium: { $exists: true } }, { utmCampaign: { $exists: true } },
+        ] } },
+        { $group: { _id: { source: '$utmSource', medium: '$utmMedium', campaign: '$utmCampaign' }, count: { $sum: 1 } } },
+        { $sort: { count: -1, '_id.source': 1, '_id.campaign': 1 } }, { $limit: 10 },
+      ],
       pages: top('$url'), countries: top('$country'), cities: top({ city: '$city', country: '$country' }),
       browsers: top('$browser'), devices: top('$device'), sources: top('$source'),
     } },
   ]);
   const unique = result.visitors[0]?.count ?? 0;
   const returning = result.visitors[0]?.returning ?? 0;
+  const formatBreakdown = (key, _id) => {
+    if (key === 'countries') return countryLabel(_id) || 'Unknown';
+    if (key === 'cities') return [_id?.city, countryLabel(_id?.country)].filter(Boolean).join(', ') || 'Unknown';
+    if (key === 'campaigns') return [_id?.source, _id?.medium, _id?.campaign].filter(Boolean).join(' / ') || 'Campaign';
+    return _id || 'Unknown';
+  };
   return {
     pageViews: result.views[0]?.count ?? 0, visits: result.sessions[0]?.count ?? 0,
     unique, returning, newVisitors: unique - returning, duration: result.sessions[0]?.duration ?? 0,
     trend: result.trend,
-    breakdowns: Object.fromEntries(['pages', 'countries', 'cities', 'browsers', 'devices', 'sources'].map(key =>
+    breakdowns: Object.fromEntries(['pages', 'countries', 'cities', 'browsers', 'devices', 'sources', 'campaigns'].map(key =>
       [key, result[key].map(({ _id, count }) => ({
-        name: key === 'cities' ? [_id?.city, _id?.country].filter(Boolean).join(', ') || 'Unknown' : _id || 'Unknown',
+        name: formatBreakdown(key, _id),
         count,
       }))])),
   };
@@ -85,5 +109,6 @@ export async function live(site) {
       } }],
     } },
   ]);
-  return { active: result.active[0]?.count ?? 0, rows: result.rows };
+  const rows = result.rows.map(row => ({ ...row, country: countryLabel(row.country) || row.country }));
+  return { active: result.active[0]?.count ?? 0, rows };
 }

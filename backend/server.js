@@ -21,11 +21,18 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const cookie = 'observatory_session';
 const sessionSeconds = 8 * 3600;
 const credentials = z.object({ email: z.email().max(254).transform(value => value.toLowerCase()), password: z.string().min(12).refine(value => Buffer.byteLength(value) <= 72), invite: z.string().max(512).optional() });
+const utmInput = z.object({
+  source: z.string().max(64).optional(),
+  medium: z.string().max(64).optional(),
+  campaign: z.string().max(64).optional(),
+}).optional();
 const trackEvent = z.object({
   type: z.enum(['page', 'heartbeat']), websiteId: z.uuid(), visitorId: z.uuid(), sessionId: z.uuid(), viewId: z.uuid(),
   url: z.string().max(2048).optional(), title: z.string().max(250).optional(), referrer: z.string().max(2048).optional(),
+  utm: utmInput,
 });
 const fail = (res, status, message) => res.status(status).json({ error: message });
+const cleanTag = value => typeof value === 'string' ? value.replace(/[^\w .:/+-]/g, '').trim().slice(0, 64) : '';
 
 function httpUrl(value) {
   try {
@@ -48,6 +55,7 @@ export async function createPlatform(config) {
   const {
     mongoUri, secret, publicUrl, registrationKey, retentionDays = 90,
     trustProxy = 0, geoLookup, serverless = false, allowedOrigins = [],
+    telegramTimezone = 'UTC', cronSecret = '',
   } = config;
   if (!mongoUri || !secret || Buffer.byteLength(secret) < 32 || !httpUrl(publicUrl) ||
       new URL(publicUrl).origin !== publicUrl || !Number.isInteger(retentionDays) || retentionDays < 1 ||
@@ -71,7 +79,7 @@ export async function createPlatform(config) {
   let telegramWorker;
   if (telegram.key) {
     await Promise.all([TelegramBot.init(), TelegramSession.init()]);
-    telegramWorker = createTelegramWorker({ ...telegram, publicUrl, clock: config.telegramClock, serverless });
+    telegramWorker = createTelegramWorker({ ...telegram, publicUrl, clock: config.telegramClock, serverless, timezone: telegramTimezone });
     if (!serverless && config.startTelegramWorker !== false) server.once('listening', () => telegramWorker.start());
     server.once('close', () => { void telegramWorker.stop(); });
   }
@@ -120,7 +128,7 @@ export async function createPlatform(config) {
     if (req.get('sec-gpc') === '1' || req.get('dnt') === '1') return res.sendStatus(204);
     const parsed = trackEvent.safeParse(req.body);
     if (!parsed.success) return fail(res, 400, 'Invalid tracking event.');
-    const { type, websiteId, viewId, visitorId, sessionId, url: rawUrl, title, referrer } = parsed.data;
+    const { type, websiteId, viewId, visitorId, sessionId, url: rawUrl, title, referrer, utm } = parsed.data;
     const site = await Website.findOne({ trackingId: websiteId, origin: req.get('origin'), enabled: true, deleted: false }).lean();
     if (!site) return fail(res, 403, 'Tracking is unavailable for this origin.');
     const now = new Date();
@@ -129,7 +137,28 @@ export async function createPlatform(config) {
       const updated = await Page.updateOne({
         ...filter, visitorId, sessionId, lastActivity: { $gte: new Date(+now - SESSION_MS), $lte: new Date(+now - 8000) },
       }, { $max: { lastActivity: now } });
-      if (updated.modifiedCount) io?.to(room(site)).emit('activity', { type, trackingId: websiteId });
+      if (updated.modifiedCount) {
+        io?.to(room(site)).emit('activity', { type, trackingId: websiteId });
+        if (telegramWorker) {
+          const earliest = await Page.findOne({ website: site._id, visitorId, sessionId })
+            .sort({ enteredAt: 1, _id: 1 }).select('_id enteredAt engagedSent').lean();
+          if (earliest && !earliest.engagedSent && +now - +earliest.enteredAt >= 60_000) {
+            const flipped = await Page.findOneAndUpdate(
+              { _id: earliest._id, engagedSent: { $ne: true } },
+              { $set: { engagedSent: true } },
+            ).lean();
+            if (flipped) {
+              const current = await Page.findOne({ ...filter, visitorId, sessionId }).lean();
+              await telegramWorker.notifyEngaged({
+                owner: site.owner,
+                site,
+                page: current || flipped,
+                elapsedSeconds: Math.floor((+now - +earliest.enteredAt) / 1000),
+              }).catch(() => {});
+            }
+          }
+        }
+      }
       return res.sendStatus(204);
     }
     const url = httpUrl(rawUrl);
@@ -138,12 +167,18 @@ export async function createPlatform(config) {
     if (/\bbot\b|crawler|spider|headlesschrome|previewbot/i.test(userAgent)) return res.sendStatus(204);
     const ua = UAParser(userAgent);
     const source = httpUrl(referrer);
+    const utmSource = cleanTag(utm?.source);
+    const utmMedium = cleanTag(utm?.medium);
+    const utmCampaign = cleanTag(utm?.campaign);
     const geo = geoLookup?.(req.ip, req) || {};
     const record = {
       ...filter, visitorId, sessionId,
       url: url.origin + cleanPath(url.pathname),
       title: (title || '').replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[redacted]'),
-      source: source && source.origin !== site.origin ? source.hostname : 'Direct',
+      source: utmSource || (source && source.origin !== site.origin ? source.hostname : 'Direct'),
+      ...(utmSource ? { utmSource } : {}),
+      ...(utmMedium ? { utmMedium } : {}),
+      ...(utmCampaign ? { utmCampaign } : {}),
       browser: ua.browser.name || 'Unknown', os: ua.os.name || 'Unknown',
       device: ua.device.type === 'tablet' ? 'Tablet' : ua.device.type === 'mobile' ? 'Mobile' : ua.device.type || 'Desktop',
       country: geo.country, region: geo.region, city: geo.city,
@@ -206,7 +241,7 @@ export async function createPlatform(config) {
     return user ? res.json({ email: user.email, realtime: !serverless }) : fail(res, 401, 'Sign in to continue.');
   });
 
-  mountTelegram(app, owner, { ...telegram, publicUrl, webhook: serverless, worker: telegramWorker });
+  mountTelegram(app, owner, { ...telegram, publicUrl, webhook: serverless, worker: telegramWorker, cronSecret, defaultTimezone: telegramTimezone });
 
   app.use('/api/websites', owner);
   app.get('/api/websites', async (req, res) => {
@@ -325,6 +360,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       retentionDays: Number(process.env.RETENTION_DAYS || 90),
       trustProxy: Number(process.env.TRUST_PROXY_HOPS || 0), geoLookup,
       telegramKey: process.env.TELEGRAM_ENCRYPTION_KEY,
+      telegramTimezone: process.env.TELEGRAM_TIMEZONE || 'UTC',
+      cronSecret: process.env.CRON_SECRET || '',
     });
     server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1', () => console.log('Observatory is listening.'));
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {

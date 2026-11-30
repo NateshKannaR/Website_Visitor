@@ -26,6 +26,9 @@ const page = new Schema({
   url: String,
   title: String,
   source: String,
+  utmSource: String,
+  utmMedium: String,
+  utmCampaign: String,
   browser: String,
   os: String,
   device: String,
@@ -34,6 +37,7 @@ const page = new Schema({
   city: String,
   enteredAt: Date,
   lastActivity: Date,
+  engagedSent: Boolean,
   telegramQueue: String,
   expiresAt: Date,
 });
@@ -43,6 +47,7 @@ page.index({ website: 1, lastActivity: -1 });
 page.index({ website: 1, visitorId: 1, enteredAt: 1 });
 page.index({ website: 1, visitorId: 1, sessionId: 1, enteredAt: 1 });
 page.index({ website: 1, visitorId: 1, sessionId: 1, lastActivity: -1 });
+page.index({ website: 1, utmSource: 1, enteredAt: -1 }, { partialFilterExpression: { utmSource: { $exists: true } } });
 page.index({ telegramQueue: 1, enteredAt: 1 }, { partialFilterExpression: { telegramQueue: { $exists: true } } });
 page.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 export const Page = model('Page', page);
@@ -57,12 +62,15 @@ const telegram = new Schema({
   verifiedAt: Date,
   pairingHash: { type: String, select: false },
   pairingExpiresAt: Date,
+  mutedUntil: Date,
+  lastDigestKey: String,
   preferences: {
     newVisitor: Boolean,
     pageView: Boolean,
     returningVisitor: Boolean,
     sessionEnded: Boolean,
     publicPaths: [String],
+    timezone: String,
   },
   nextUpdate: { type: Number, default: 0 },
   runAt: Date,

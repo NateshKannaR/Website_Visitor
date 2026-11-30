@@ -1,5 +1,4 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { TelegramBot } from '../database/models.js';
@@ -12,10 +11,20 @@ const defaultPreferences = {
   newVisitor: true, pageView: false, returningVisitor: true, sessionEnded: false, publicPaths: [],
 };
 
+const validTimezone = tz => {
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 const preferences = z.object({
   newVisitor: z.boolean(), pageView: z.boolean(), returningVisitor: z.boolean(), sessionEnded: z.boolean(),
   publicPaths: z.array(z.string().trim().max(200).regex(/^\/(?!\/)[\w./%~-]*$/)
     .refine(path => new URL(path, 'https://example.test').pathname === path)).max(30),
+  timezone: z.string().trim().min(1).max(64).refine(validTimezone).optional(),
 });
 const configuration = z.object({
   token: z.string().trim().regex(/^\d{5,16}:[A-Za-z0-9_-]{30,80}$/),
@@ -29,23 +38,37 @@ const pairing = () => {
 const present = bot => bot && ({
   username: bot.username, chatId: bot.chatId ?? '', verified: Boolean(bot.verifiedAt),
   pairingExpiresAt: bot.verifiedAt ? null : bot.pairingExpiresAt,
+  mutedUntil: bot.mutedUntil && new Date(bot.mutedUntil) > new Date() ? bot.mutedUntil : null,
   preferences: bot.preferences, error: bot.noticeError || bot.pollError || '',
 });
 
-export function mountTelegram(app, owner, { key, request, publicUrl = '', webhook = false, worker }) {
+function matchesSecret(provided, expected) {
+  if (!provided || !expected) return false;
+  const providedBuf = Buffer.from(provided);
+  const expectedBuf = Buffer.from(expected);
+  return providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf);
+}
+
+export function mountTelegram(app, owner, { key, request, publicUrl = '', webhook = false, worker, cronSecret = '', defaultTimezone = 'UTC' }) {
   const edits = rateLimit({ windowMs: 60_000, limit: 15, standardHeaders: 'draft-8', legacyHeaders: false });
   const webhookLimit = rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: 'draft-8', legacyHeaders: false });
   const useWebhook = Boolean(key && webhook && publicUrl.startsWith('https:') && worker);
+
+  app.get('/api/cron/digest', async (req, res) => {
+    if (!key || !worker) return res.status(503).json({ error: 'Telegram is disabled on this server.' });
+    if (!cronSecret) return res.status(503).json({ error: 'CRON_SECRET is not configured.' });
+    const header = req.get('authorization') || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+    if (!matchesSecret(token, cronSecret)) return res.sendStatus(401);
+    const sent = await worker.sendDailyDigests();
+    return res.json({ ok: true, sent });
+  });
 
   app.post('/api/telegram/webhook/:connection', webhookLimit, async (req, res) => {
     if (!useWebhook) return res.sendStatus(404);
     const { connection } = req.params;
     if (!z.uuid().safeParse(connection).success) return res.sendStatus(404);
-    const provided = req.get('x-telegram-bot-api-secret-token') || '';
-    const expected = webhookSecret(key, connection);
-    const providedBuf = Buffer.from(provided);
-    const expectedBuf = Buffer.from(expected);
-    if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
+    if (!matchesSecret(req.get('x-telegram-bot-api-secret-token') || '', webhookSecret(key, connection))) {
       return res.sendStatus(401);
     }
     if (req.body && typeof req.body === 'object') {
@@ -97,8 +120,8 @@ export function mountTelegram(app, owner, { key, request, publicUrl = '', webhoo
           encryptedToken: encryptToken(token, key, connection), pairingHash, pairingExpiresAt,
           nextUpdate: 0, runAt: new Date(), pollAt: new Date(), noticeAt: new Date(), pollFailures: 0, noticeFailures: 0,
         },
-        $setOnInsert: { preferences: defaultPreferences },
-        $unset: { verifiedAt: 1, pollError: 1, noticeError: 1, lastSentAt: 1, lease: 1 },
+        $setOnInsert: { preferences: { ...defaultPreferences, timezone: defaultTimezone } },
+        $unset: { verifiedAt: 1, pollError: 1, noticeError: 1, lastSentAt: 1, lease: 1, mutedUntil: 1 },
       }, { upsert: true, returnDocument: 'after' }).lean();
       res.json({ bot: present(bot), pairingLink: `https://t.me/${bot.username}?start=${code}` });
     } catch (error) {
@@ -117,9 +140,16 @@ export function mountTelegram(app, owner, { key, request, publicUrl = '', webhoo
   app.patch('/api/telegram/preferences', async (req, res) => {
     const parsed = preferences.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Choose notification types and enter up to 30 exact public paths, one per line.' });
-    const bot = await TelegramBot.findOneAndUpdate({ owner: req.owner }, {
-      $set: { preferences: { ...parsed.data, publicPaths: [...new Set(parsed.data.publicPaths)] } },
-    }, { returnDocument: 'after' }).lean();
+    const nextPrefs = {
+      newVisitor: parsed.data.newVisitor,
+      pageView: parsed.data.pageView,
+      returningVisitor: parsed.data.returningVisitor,
+      sessionEnded: parsed.data.sessionEnded,
+      publicPaths: [...new Set(parsed.data.publicPaths)],
+    };
+    const update = Object.fromEntries(Object.entries(nextPrefs).map(([field, value]) => [`preferences.${field}`, value]));
+    if (parsed.data.timezone) update['preferences.timezone'] = parsed.data.timezone;
+    const bot = await TelegramBot.findOneAndUpdate({ owner: req.owner }, { $set: update }, { returnDocument: 'after' }).lean();
     if (!bot) return res.status(404).json({ error: 'Connect a bot first.' });
     res.json({ bot: present(bot) });
   });

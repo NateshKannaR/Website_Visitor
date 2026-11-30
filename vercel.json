@@ -12,5 +12,8 @@
     { "source": "/tracker.js", "destination": "/api/index.js" },
     { "source": "/healthz", "destination": "/api/index.js" },
     { "source": "/(.*)", "destination": "/index.html" }
+  ],
+  "crons": [
+    { "path": "/api/cron/digest", "schedule": "30 15 * * *" }
   ]
 }

@@ -63,6 +63,8 @@ export default function Telegram({ api, onSignOut }) {
     const form = new FormData(event.currentTarget);
     const preferences = Object.fromEntries(Object.keys(options).map(option => [option, form.has(option)]));
     preferences.publicPaths = String(form.get('publicPaths')).split(/\r?\n/).map(path => path.trim()).filter(Boolean);
+    const tz = String(form.get('timezone') || '').trim();
+    if (tz) preferences.timezone = tz;
     change('/telegram/preferences', 'PATCH', preferences, 'Preferences saved.');
   }
 
@@ -79,7 +81,7 @@ export default function Telegram({ api, onSignOut }) {
       {bot && <section className="panel site-panel stack">
         <div className="site-header">
           <div><h2>@{bot.username}</h2>{bot.chatId && <p className="muted">Private chat {bot.chatId}</p>}</div>
-          <span className={bot.verified ? 'pill online' : 'pill'}><span className="status-dot"/>{bot.verified ? 'Connected' : 'Pairing required'}</span>
+          <span className={bot.verified && !bot.mutedUntil ? 'pill online' : 'pill'}><span className="status-dot"/>{!bot.verified ? 'Pairing required' : bot.mutedUntil ? `Muted until ${new Date(bot.mutedUntil).toLocaleTimeString()}` : 'Connected'}</span>
         </div>
         {bot.error && <p className="error" role="alert">{bot.error}</p>}
         {!bot.verified && <div className="stack">
@@ -111,6 +113,14 @@ export default function Telegram({ api, onSignOut }) {
           <div className="grid gap-3 sm:grid-cols-2">{Object.entries(options).map(([id, label]) =>
             <label key={id} className="check"><input type="checkbox" name={id} defaultChecked={bot.preferences[id]}/>{label}</label>)}
           </div>
+          <label>Notification timezone
+            <select name="timezone" defaultValue={bot.preferences.timezone || 'Asia/Kolkata'}>
+              <option value="Asia/Kolkata">IST (Asia/Kolkata)</option>
+              <option value="UTC">UTC</option>
+              <option value="America/New_York">US Eastern (America/New_York)</option>
+              <option value="Europe/London">UK (Europe/London)</option>
+            </select>
+          </label>
           <label>Public page paths
             <textarea name="publicPaths" rows={4} maxLength={6200} placeholder={'/pricing\n/docs'} defaultValue={bot.preferences.publicPaths.join('\n')} className="telegram-paths"/>
           </label>

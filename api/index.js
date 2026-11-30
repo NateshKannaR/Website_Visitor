@@ -46,6 +46,8 @@ export function createVercelConfig(env = process.env) {
     retentionDays: env.RETENTION_DAYS ? Number(env.RETENTION_DAYS) : 90,
     trustProxy: env.TRUST_PROXY_HOPS === undefined || env.TRUST_PROXY_HOPS === '' ? 1 : Number(env.TRUST_PROXY_HOPS),
     telegramKey: env.TELEGRAM_ENCRYPTION_KEY || undefined,
+    telegramTimezone: env.TELEGRAM_TIMEZONE || 'Asia/Kolkata',
+    cronSecret: env.CRON_SECRET || '',
     geoLookup: vercelGeoLookup,
     serverless: true,
   };

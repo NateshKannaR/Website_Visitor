@@ -52,6 +52,23 @@
       }
     } catch {}
   }
+  function readUtm() {
+    try {
+      const params = new URLSearchParams(location.search);
+      const clean = name => (params.get(name) || '').trim().slice(0, 64);
+      const utmSource = clean('utm_source') || clean('ref');
+      const utmMedium = clean('utm_medium');
+      const utmCampaign = clean('utm_campaign');
+      if (!utmSource && !utmMedium && !utmCampaign) return undefined;
+      return {
+        ...(utmSource ? { source: utmSource } : {}),
+        ...(utmMedium ? { medium: utmMedium } : {}),
+        ...(utmCampaign ? { campaign: utmCampaign } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
   function trackPage() {
     if (!allowed || optedOut() || document.visibilityState === 'hidden') return;
     const now = Date.now();
@@ -64,7 +81,13 @@
     saveSession();
     let referrer = '';
     try { referrer = new URL(document.referrer).origin; } catch {}
-    send('page', { url, title: script.dataset.trackTitle === 'false' ? '' : document.title.slice(0, 250), referrer });
+    const utm = readUtm();
+    send('page', {
+      url,
+      title: script.dataset.trackTitle === 'false' ? '' : document.title.slice(0, 250),
+      referrer,
+      ...(utm ? { utm } : {}),
+    });
   }
   function tick() {
     if (!allowed || optedOut() || document.visibilityState === 'hidden') return;

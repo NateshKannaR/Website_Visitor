@@ -4,7 +4,10 @@ import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, Res
 
 const number = new Intl.NumberFormat();
 const colors = ['#a79afa', '#61dcc2', '#70a8f7', '#e5a975', '#dc83ad', '#9a9fb1'];
-const groups = { pages: 'Top pages', devices: 'Devices', countries: 'Countries', cities: 'Cities', sources: 'Traffic sources', browsers: 'Browsers' };
+const groups = {
+  pages: 'Top pages', devices: 'Devices', countries: 'Countries',
+  cities: 'Cities', sources: 'Traffic sources', campaigns: 'Campaigns (UTM)', browsers: 'Browsers',
+};
 const duration = seconds => `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
 
 function chartPoints(trend, { from, to, unit }) {
@@ -64,7 +67,7 @@ export default function Overview({ snapshot, realtime, range }) {
 
 function Breakdown({ name, title, rows }) {
   const isPie = name === 'devices';
-  const bars = ['countries', 'sources', 'pages'].includes(name);
+  const bars = ['countries', 'sources', 'campaigns', 'pages'].includes(name);
   const visible = rows.slice(0, 5);
   return <section className="panel breakdown"><h2>{title}</h2>
     {!rows.length ? <div className="empty">No page views in this range.</div> : <>
