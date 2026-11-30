@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Send } from 'lucide-react';
 
 const options = {
   newVisitor: 'New visitors',
@@ -80,7 +81,9 @@ export default function Telegram({ api, onSignOut }) {
     {settings?.available && <>
       {bot && <section className="panel site-panel stack">
         <div className="site-header">
-          <div><h2>@{bot.username}</h2>{bot.chatId && <p className="muted">Private chat {bot.chatId}</p>}</div>
+          <div className="site-name"><span className="metric-icon blue"><Send size={17}/></span>
+            <div><h2>@{bot.username}</h2>{bot.chatId && <p className="muted">Private chat {bot.chatId}</p>}</div>
+          </div>
           <span className={bot.verified && !bot.mutedUntil ? 'pill online' : 'pill'}><span className="status-dot"/>{!bot.verified ? 'Pairing required' : bot.mutedUntil ? `Muted until ${new Date(bot.mutedUntil).toLocaleTimeString()}` : 'Connected'}</span>
         </div>
         {bot.error && <p className="error" role="alert">{bot.error}</p>}
@@ -111,7 +114,7 @@ export default function Telegram({ api, onSignOut }) {
         <h2>Notification preferences</h2>
         <form className="stack mt-3" key={bot.username} onSubmit={savePreferences}>
           <div className="grid gap-3 sm:grid-cols-2">{Object.entries(options).map(([id, label]) =>
-            <label key={id} className="check"><input type="checkbox" name={id} defaultChecked={bot.preferences[id]}/>{label}</label>)}
+            <label key={id} className="check telegram-option"><input type="checkbox" name={id} defaultChecked={bot.preferences[id]}/>{label}</label>)}
           </div>
           <label>Notification timezone
             <select name="timezone" defaultValue={bot.preferences.timezone || 'Asia/Kolkata'}>

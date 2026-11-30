@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -10,6 +11,7 @@ import { io as connect } from 'socket.io-client';
 import WebSocket from 'ws';
 import { createPlatform } from '../backend/server.js';
 import { Page } from '../database/models.js';
+import { reportCsv } from '../frontend/src/report.js';
 
 const publicUrl = 'http://localhost:3000';
 const publisher = 'https://publisher.example';
@@ -98,6 +100,13 @@ test('cross-origin tracker feeds scoped realtime and dashboard analytics', { tim
   const dashboard = new JSDOM(html, { url: base, pretendToBeVisual: true });
   const realFetch = globalThis.fetch;
   const { window: dashboardWindow } = dashboard;
+  if (!dashboardWindow.HTMLDialogElement.prototype.showModal) {
+    dashboardWindow.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    dashboardWindow.HTMLDialogElement.prototype.close = function () {
+      this.open = false;
+      this.dispatchEvent(new dashboardWindow.Event('close'));
+    };
+  }
   class AuthenticatedSocket extends WebSocket {
     constructor(url, protocols) {
       super(url, protocols, { headers: { Cookie: cookie, Origin: publicUrl } });
@@ -158,6 +167,25 @@ test('cross-origin tracker feeds scoped realtime and dashboard analytics', { tim
     await waitFor(() => dashboardWindow.document.querySelector('td .page-cell')?.textContent === '/pricing',
       'Live visitor table did not update from the tracker without a reload');
     assert.match(dashboardText(), /1 active/);
+    const status = dashboardWindow.document.querySelector('[aria-label="Visitor status"]');
+    status.value = 'inactive';
+    status.dispatchEvent(new dashboardWindow.Event('change', { bubbles: true }));
+    await waitFor(() => dashboardText().includes('No visitors match these filters.'), 'Status filter did not hide active visitors');
+    [...dashboardWindow.document.querySelectorAll('button')].find(button => button.textContent === 'Clear filters').click();
+
+    const search = dashboardWindow.document.querySelector('[aria-label="Search visitors"]');
+    const setValue = Object.getOwnPropertyDescriptor(dashboardWindow.HTMLInputElement.prototype, 'value').set;
+    setValue.call(search, 'different-page');
+    search.dispatchEvent(new dashboardWindow.Event('input', { bubbles: true }));
+    await waitFor(() => dashboardText().includes('No visitors match these filters.'), 'Search did not filter visitors');
+    setValue.call(search, 'pricing');
+    search.dispatchEvent(new dashboardWindow.Event('input', { bubbles: true }));
+    const visitor = await waitFor(() => dashboardWindow.document.querySelector('.visitor-id'), 'Search did not match the visited page');
+    visitor.click();
+    const dialog = await waitFor(() => dashboardWindow.document.querySelector('dialog[open]'), 'Visitor details did not open');
+    assert.ok(dialog.textContent.includes(publisher + '/pricing'));
+    assert.ok(dialog.textContent.includes('Entry time'));
+    dialog.querySelector('[aria-label="Close visitor details"]').click();
     [...dashboardWindow.document.querySelectorAll('nav button')]
       .find(button => button.textContent === 'Overview').click();
     await waitFor(() => [...dashboardWindow.document.querySelectorAll('.metric')]
@@ -176,11 +204,42 @@ test('cross-origin tracker feeds scoped realtime and dashboard analytics', { tim
     assert.equal(stats.breakdowns.sources[0].name, 'search.example');
     assert.equal(stats.breakdowns.pages.length, 2);
     assert.equal(stats.trend[0].count, 1);
+    assert.equal(stats.trend.reduce((sum, point) => sum + point.pageViews, 0), 2);
     assert.equal((await request('/api/websites', { cookie })).json[0].lastSeen, live.rows[0].lastActivity);
     assert.equal(leaked, false);
     assert.ok(statuses.every(status => status === 204));
 
-    await Page.updateMany({}, { lastActivity: new Date(Date.now() - 65_000) });
+    const to = new Date();
+    const from = new Date(+to - 7 * 86_400_000);
+    const past = new Date(+from - 86_400_000);
+    const { _id, ...priorPage } = await Page.findOne({ viewId: firstPage.viewId }).lean();
+    await Page.create({
+      ...priorPage, viewId: randomUUID(), visitorId: randomUUID(), sessionId: randomUUID(),
+      enteredAt: past, lastActivity: new Date(+past + 15_000),
+    });
+    const params = new URLSearchParams({ compare: 'true', from: from.toISOString(), to: to.toISOString() });
+    const compared = await request(site + '/analytics?' + params, { cookie });
+    assert.equal(compared.response.status, 200);
+    assert.equal(compared.json.pageViews, 2);
+    assert.deepEqual(compared.json.comparison, {
+      unique: 1, visits: 1, pageViews: 1, duration: 15,
+      from: new Date(+from - 7 * 86_400_000).toISOString(), to: from.toISOString(),
+    });
+    assert.equal((await request(site + '/analytics?' + params, { cookie: otherCookie })).response.status, 404);
+    assert.equal((await request(site + '/analytics?compare=yes', { cookie })).response.status, 400);
+    [...dashboardWindow.document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Compare').click();
+    await waitFor(() => dashboardText().includes('+100%'), 'Comparison did not show the page-view change');
+    const exportButton = dashboardWindow.document.querySelector('.export-button');
+    assert.equal(exportButton.disabled, false);
+    const csv = reportCsv({ ...created.json, name: '=SUM(1,1) "Example"' }, {
+      data: compared.json, range: { from, to, unit: 'day' },
+    });
+    assert.ok(csv.includes(`"Website","'=SUM(1,1) ""Example"""`));
+    assert.ok(csv.includes('"Previous totals","Page views",1'));
+    assert.ok(csv.includes('"Top pages","https://publisher.example/pricing"'));
+    assert.ok(!csv.includes(firstPage.visitorId));
+
+    await Page.updateMany({ enteredAt: { $gte: from } }, { lastActivity: new Date(Date.now() - 65_000) });
     const expired = (await request(site + '/live', { cookie })).json;
     assert.equal(expired.active, 0);
     assert.equal(expired.rows[0].active, false);

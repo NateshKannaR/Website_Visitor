@@ -288,13 +288,17 @@ export async function createPlatform(config) {
   });
   app.get('/api/websites/:trackingId/live', async (req, res) => res.json(await live(req.site)));
   app.get('/api/websites/:trackingId/analytics', async (req, res) => {
-    const input = z.object({ from: z.iso.datetime().optional(), to: z.iso.datetime().optional(), unit: z.enum(['hour', 'day', 'week', 'month']).default('day') }).safeParse(req.query);
+    const input = z.object({
+      from: z.iso.datetime().optional(), to: z.iso.datetime().optional(),
+      unit: z.enum(['hour', 'day', 'week', 'month']).default('day'),
+      compare: z.enum(['true', 'false']).optional(),
+    }).safeParse(req.query);
     if (!input.success) return fail(res, 400, 'Invalid date range or interval.');
     const to = input.data.to ? new Date(input.data.to) : new Date();
     const from = input.data.from ? new Date(input.data.from) : new Date(+to - 7 * 86_400_000);
     const span = +to - +from;
     if (span <= 0 || span > 366 * 86_400_000 || (input.data.unit === 'hour' && span > 31 * 86_400_000)) return fail(res, 400, 'Choose a supported date range.');
-    res.json(await analytics(req.site, from, to, input.data.unit));
+    res.json(await analytics(req.site, from, to, input.data.unit, input.data.compare === 'true'));
   });
   app.get('/api/websites/:trackingId/pageviews', async (req, res) => {
     const rows = await Page.find({ website: req.site._id }).sort({ enteredAt: -1 }).limit(100)

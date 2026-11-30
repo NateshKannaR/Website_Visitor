@@ -19,21 +19,33 @@ const top = (field) => [
   { $sort: { count: -1, _id: 1 } }, { $limit: 10 },
 ];
 
-export async function analytics(site, from, to, unit) {
-  const match = { website: site._id, enteredAt: { $gte: from, $lt: to } };
-  const [result] = await Page.aggregate([
-    { $match: match },
+const views = [{ $count: 'count' }];
+const sessions = [
+  { $group: {
+    _id: { visitor: '$visitorId', session: '$sessionId' },
+    entry: { $min: '$enteredAt' }, last: { $max: '$lastActivity' },
+  } },
+  { $group: { _id: null, count: { $sum: 1 }, duration: {
+    $avg: { $divide: [{ $subtract: ['$last', '$entry'] }, 1000] },
+  } } },
+];
+const uniqueVisitors = [{ $group: { _id: '$visitorId' } }, { $count: 'count' }];
+
+function totals(result) {
+  return {
+    pageViews: result.views[0]?.count ?? 0,
+    visits: result.sessions[0]?.count ?? 0,
+    unique: result.visitors[0]?.count ?? 0,
+    duration: result.sessions[0]?.duration ?? 0,
+  };
+}
+
+export async function analytics(site, from, to, unit, compare = false) {
+  const period = (start, end) => ({ website: site._id, enteredAt: { $gte: start, $lt: end } });
+  const current = Page.aggregate([
+    { $match: period(from, to) },
     { $facet: {
-      views: [{ $count: 'count' }],
-      sessions: [
-        { $group: {
-          _id: { visitor: '$visitorId', session: '$sessionId' },
-          entry: { $min: '$enteredAt' }, last: { $max: '$lastActivity' },
-        } },
-        { $group: { _id: null, count: { $sum: 1 }, duration: {
-          $avg: { $divide: [{ $subtract: ['$last', '$entry'] }, 1000] },
-        } } },
-      ],
+      views, sessions,
       visitors: [
         { $group: { _id: '$visitorId' } },
         { $lookup: { from: Page.collection.name, localField: '_id', foreignField: 'visitorId',
@@ -45,8 +57,11 @@ export async function analytics(site, from, to, unit) {
         } } },
       ],
       trend: [
-        { $group: { _id: { bucket: { $dateTrunc: { date: '$enteredAt', unit, startOfWeek: 'monday' } }, visitor: '$visitorId' } } },
-        { $group: { _id: '$_id.bucket', count: { $sum: 1 } } },
+        { $group: {
+          _id: { bucket: { $dateTrunc: { date: '$enteredAt', unit, startOfWeek: 'monday' } }, visitor: '$visitorId' },
+          pageViews: { $sum: 1 },
+        } },
+        { $group: { _id: '$_id.bucket', count: { $sum: 1 }, pageViews: { $sum: '$pageViews' } } },
         { $sort: { _id: 1 } },
       ],
       campaigns: [
@@ -60,7 +75,13 @@ export async function analytics(site, from, to, unit) {
       browsers: top('$browser'), devices: top('$device'), sources: top('$source'),
     } },
   ]);
-  const unique = result.visitors[0]?.count ?? 0;
+  const previousFrom = new Date(2 * +from - +to);
+  const previous = compare ? Page.aggregate([
+    { $match: period(previousFrom, from) },
+    { $facet: { views, sessions, visitors: uniqueVisitors } },
+  ]) : null;
+  const [[result], prior] = await Promise.all([current, previous]);
+  const summary = totals(result);
   const returning = result.visitors[0]?.returning ?? 0;
   const formatBreakdown = (key, _id) => {
     if (key === 'countries') return countryLabel(_id) || 'Unknown';
@@ -69,8 +90,8 @@ export async function analytics(site, from, to, unit) {
     return _id || 'Unknown';
   };
   return {
-    pageViews: result.views[0]?.count ?? 0, visits: result.sessions[0]?.count ?? 0,
-    unique, returning, newVisitors: unique - returning, duration: result.sessions[0]?.duration ?? 0,
+    ...summary, returning, newVisitors: summary.unique - returning,
+    ...(prior && { comparison: { ...totals(prior[0]), from: previousFrom, to: from } }),
     trend: result.trend,
     breakdowns: Object.fromEntries(['pages', 'countries', 'cities', 'browsers', 'devices', 'sources', 'campaigns'].map(key =>
       [key, result[key].map(({ _id, count }) => ({

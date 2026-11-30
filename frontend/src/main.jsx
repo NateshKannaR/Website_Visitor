@@ -1,16 +1,16 @@
 import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, BarChart3, ChartNoAxesCombined, CircleHelp, Code2, Copy, Globe2, LayoutDashboard, LogOut, Plus, Radio, Send, X } from 'lucide-react';
+import { Activity, BarChart3, CalendarDays, ChartNoAxesCombined, ChevronDown, Code2, Copy, Download, GitCompareArrows, Globe2, LayoutDashboard, LogOut, Menu, Plus, Radio, Send, X } from 'lucide-react';
 import { io } from 'socket.io-client';
 import Telegram from './Telegram.jsx';
+import Live from './Live.jsx';
+import { downloadReport } from './report.js';
 import './style.css';
 
 const Overview = lazy(() => import('./Overview.jsx'));
-const number = new Intl.NumberFormat();
 const ranges = { '24 hours': [1, 'hour'], '7 days': [7, 'day'], '30 days': [30, 'day'], '90 days': [90, 'week'], '12 months': [365, 'month'] };
 const navigation = [[LayoutDashboard, 'Overview', 'overview'], [Radio, 'Live visitors', 'live'], [Globe2, 'Websites', 'websites'], [Send, 'Telegram', 'telegram']];
 const textDate = value => value ? new Date(value).toLocaleString() : '—';
-const liveDefaults = { active: 0, rows: [] };
 
 async function api(url, { body, ...options } = {}) {
   const response = await fetch('/api' + url, {
@@ -60,19 +60,28 @@ function Auth({ onSignIn }) {
   </section></main>;
 }
 
-function DateControls({ range, setRange, custom, setCustom }) {
-  return <div className="filters">
-    <select aria-label="Date range" value={range} onChange={event => setRange(event.target.value)}>
-      {Object.keys(ranges).map(key => <option key={key}>{key}</option>)}<option>Custom</option>
-    </select>
-    {range === 'Custom' && <>
-      <input aria-label="Start date" type="date" value={custom.from} onChange={event => setCustom({ ...custom, from: event.target.value })}/>
-      <input aria-label="End date" type="date" value={custom.to} onChange={event => setCustom({ ...custom, to: event.target.value })}/>
-      <select aria-label="Group visitors by" value={custom.unit} onChange={event => setCustom({ ...custom, unit: event.target.value })}>
+function DateControls({ range, setRange, custom, setCustom, compare, setCompare, snapshot, site }) {
+  const comparison = snapshot?.data.comparison;
+  const date = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
+  return <section className="panel report-toolbar" aria-label="Report controls">
+    <div className="report-controls">
+      <div className="select-icon"><CalendarDays size={17} aria-hidden="true"/>
+        <select aria-label="Date range" value={range} onChange={event => setRange(event.target.value)}>
+          {Object.keys(ranges).map(key => <option key={key} value={key}>Last {key}</option>)}<option value="Custom">Custom range</option>
+        </select>
+      </div>
+      <button type="button" className="secondary" aria-pressed={compare} onClick={() => setCompare(!compare)}><GitCompareArrows size={16}/> Compare</button>
+      {comparison && <span className="comparison-range">vs. {date.format(new Date(comparison.from))} – {date.format(new Date(+new Date(comparison.to) - 1))} UTC</span>}
+    </div>
+    <button type="button" className="secondary export-button" disabled={!snapshot} onClick={() => downloadReport(site, snapshot)}><Download size={16}/> Export CSV</button>
+    {range === 'Custom' && <div className="custom-dates">
+      <label>Start date<input type="date" value={custom.from} max={custom.to || undefined} onChange={event => setCustom({ ...custom, from: event.target.value })}/></label>
+      <label>End date<input type="date" value={custom.to} min={custom.from || undefined} onChange={event => setCustom({ ...custom, to: event.target.value })}/></label>
+      <label>Group by<select value={custom.unit} onChange={event => setCustom({ ...custom, unit: event.target.value })}>
         {['hour', 'day', 'week', 'month'].map(unit => <option value={unit} key={unit}>{unit[0].toUpperCase() + unit.slice(1)}</option>)}
-      </select>
-    </>}
-  </div>;
+      </select></label>
+    </div>}
+  </section>;
 }
 
 function makeRange(range, custom) {
@@ -84,26 +93,9 @@ function makeRange(range, custom) {
   if (!custom.from || !custom.to) return null;
   const from = new Date(custom.from + 'T00:00:00Z');
   const to = new Date(+new Date(custom.to + 'T00:00:00Z') + 86_400_000);
-  if (!Number.isFinite(+from) || !Number.isFinite(+to) || to <= from) return null;
+  const days = (+to - +from) / 86_400_000;
+  if (!Number.isFinite(days) || days < 1 || days > (custom.unit === 'hour' ? 31 : 366)) return null;
   return { from, to, unit: custom.unit };
-}
-
-function Live({ data }) {
-  return <section className="panel"><div className="section-heading">
-    <div><h2>Visitor activity</h2><p className="muted">Up to 100 recent visitors from the past 24 hours</p></div>
-    <span className="pill online"><span className="status-dot"/>{number.format(data.active)} active</span>
-  </div>
-  <div className="table-scroll"><table><thead><tr>{['Visitor ID', 'Location', 'Device / OS', 'Browser', 'Current page', 'Entry time', 'Last activity', 'Status'].map(label => <th key={label}>{label}</th>)}</tr></thead>
-    <tbody>{data.rows.map(row => <tr key={row.visitorId}>
-      <td><code title={row.visitorId}>{row.visitorId.slice(0, 8)}</code></td>
-      <td>{[row.city, row.region, row.country].filter(Boolean).join(', ') || 'Unknown'}</td>
-      <td>{[row.device, row.os].filter(Boolean).join(' / ')}</td><td>{row.browser}</td>
-      <td><span className="page-cell" title={row.title ? row.title + ' · ' + row.url : row.url}>{new URL(row.url).pathname}</span></td>
-      <td>{textDate(row.enteredAt)}</td><td>{textDate(row.lastActivity)}</td>
-      <td><span className={'pill ' + (row.active ? 'online' : '')}><span className="status-dot"/>{row.active ? 'Active' : 'Inactive'}</span></td>
-    </tr>)}</tbody></table></div>
-    {!data.rows.length && <div className="empty">Visitor activity will appear after your tracker receives its first visit.</div>}
-  </section>;
 }
 
 function Websites({ sites, refresh, openAnalytics }) {
@@ -131,7 +123,7 @@ function Websites({ sites, refresh, openAnalytics }) {
   }
   return <div className="stack">
     {error && <p className="error" role="alert">{error}</p>}
-    <section className="panel site-panel"><h2>Connect a website</h2>
+    <section className="panel site-panel"><div className="site-name"><span className="metric-icon violet"><Plus size={19}/></span><h2>Connect a website</h2></div>
       <form onSubmit={add} className="site-form">
         <label>Website name<input name="name" placeholder="My website" maxLength={80} required/></label>
         <label>Website origin<input name="domain" placeholder="https://example.com" maxLength={300} required/></label>
@@ -142,10 +134,12 @@ function Websites({ sites, refresh, openAnalytics }) {
     {sites.map(site => {
       const snippet = `<script src="${location.origin}/tracker.js" data-website-id="${site.trackingId}"${consent ? ' data-consent="required"' : ''} defer></script>`;
       return <section key={site.trackingId} className="panel site-panel">
-        <div className="site-header"><div className="site-name"><Globe2 size={20}/><div><h2>{site.name}</h2><span className="muted">{site.origin}</span></div></div>
+        <div className="site-header"><div className="site-name"><span className="metric-icon violet"><Globe2 size={20}/></span><div><h2>{site.name}</h2><span className="muted">{site.origin}</span></div></div>
           <span className={'pill ' + (site.enabled && site.lastSeen ? 'online' : '')}><span className="status-dot"/>{site.enabled ? site.lastSeen ? 'Receiving data' : 'Awaiting first visit' : 'Disabled'}</span></div>
-        <p className="muted">Place the script before the closing head tag. {consent && 'Call VisitorTracker.setConsent(true) from your consent manager after the script loads.'}</p>
-        <div className="snippet"><Code2 size={18}/><code>{snippet}</code><button className="secondary" onClick={() => copy(site, snippet)}><Copy size={15}/>{copied === site.trackingId ? 'Copied' : 'Copy'}</button></div>
+        <details className="site-install"><summary><Code2 size={17}/> Tracking code <ChevronDown size={16}/></summary>
+          <p className="muted">Place the script before the closing head tag. {consent && 'Call VisitorTracker.setConsent(true) from your consent manager after the script loads.'}</p>
+          <div className="snippet"><code>{snippet}</code><button className="secondary" onClick={() => copy(site, snippet)}><Copy size={15}/>{copied === site.trackingId ? 'Copied' : 'Copy'}</button></div>
+        </details>
         <div className="site-actions"><small className="muted">Last activity {textDate(site.lastSeen)}</small>
           <button className="secondary" onClick={() => openAnalytics(site.trackingId)}><BarChart3 size={16}/> Analytics</button>
           <button className="secondary" disabled={busy} onClick={() => action(() => api('/websites/' + site.trackingId, { method: 'PATCH', body: { enabled: !site.enabled } }))}>{site.enabled ? 'Disable' : 'Enable'}</button>
@@ -168,6 +162,7 @@ function Dashboard({ user, onSignOut }) {
   const [sites, setSites] = useState(null);
   const [selected, setSelected] = useState(() => new URLSearchParams(location.search).get('website') || '');
   const [range, setRange] = useState('7 days');
+  const [compare, setCompare] = useState(false);
   const [custom, setCustom] = useState({ from: '', to: '', unit: 'day' });
   const [snapshot, setSnapshot] = useState(null);
   const [liveState, setLive] = useState(null);
@@ -180,6 +175,7 @@ function Dashboard({ user, onSignOut }) {
   const id = site?.trackingId;
   const trafficTab = tab === 'overview' || tab === 'live';
   const realtimeEnabled = user.realtime !== false;
+  const pageLabel = navigation.find(item => item[2] === tab)[1];
   const refreshRef = useRef(null);
   const refreshSites = useCallback(async () => {
     try { setSites(await api('/websites')); setSiteError(''); }
@@ -187,6 +183,13 @@ function Dashboard({ user, onSignOut }) {
   }, [onSignOut]);
 
   useEffect(() => { refreshSites().catch(() => {}); }, [refreshSites]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const close = event => { if (event.key === 'Escape') setMenu(false); };
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, [menu]);
   useEffect(() => {
     if (tab !== 'websites') return;
     refreshSites().catch(() => {});
@@ -225,12 +228,12 @@ function Dashboard({ user, onSignOut }) {
       try {
         const bounds = makeRange(range, custom);
         const livePromise = api('/websites/' + id + '/live', { signal });
-        const query = bounds && new URLSearchParams({ from: bounds.from.toISOString(), to: bounds.to.toISOString(), unit: bounds.unit });
+        const query = bounds && new URLSearchParams({ from: bounds.from.toISOString(), to: bounds.to.toISOString(), unit: bounds.unit, compare: String(compare) });
         const analyticsPromise = bounds && tab === 'overview' ? api('/websites/' + id + '/analytics?' + query, { signal }) : null;
         const [liveData, data] = await Promise.all([livePromise, analyticsPromise]);
         if (signal.aborted) return;
         setLive({ id, data: liveData });
-        setSnapshot(data ? { id, range: bounds, name: range, custom, data } : null);
+        setSnapshot(data ? { id, range: bounds, name: range, custom, compare, data } : null);
         setTrafficError('');
       } catch (error) {
         if (signal.aborted) return;
@@ -246,7 +249,7 @@ function Dashboard({ user, onSignOut }) {
     refresh();
     const timer = setInterval(refresh, 15_000);
     return () => { controller.abort(); clearInterval(timer); refreshRef.current = null; };
-  }, [id, range, custom, tab, trafficTab, onSignOut, refreshSites]);
+  }, [id, range, custom, compare, tab, trafficTab, onSignOut, refreshSites]);
 
   function navigate(key) { setTab(key); setMenu(false); }
   async function logOut() {
@@ -255,36 +258,57 @@ function Dashboard({ user, onSignOut }) {
     catch (error) { setSiteError(error.message); }
     finally { setLoggingOut(false); }
   }
-  const realtime = liveState && liveState.id === id ? liveState.data : liveDefaults;
-  const currentSnapshot = snapshot?.id === id && snapshot?.name === range && snapshot?.custom === custom ? snapshot : null;
+  const realtime = liveState && liveState.id === id ? liveState.data : null;
+  const currentSnapshot = snapshot?.id === id && snapshot?.name === range && snapshot?.custom === custom &&
+    snapshot?.compare === compare ? snapshot : null;
+  const description = {
+    overview: 'Track visits, page views, and how people discover your website.',
+    live: 'Search and inspect recent visitor activity.',
+    websites: 'Manage your websites and install their tracking scripts.',
+    telegram: 'Manage visitor alerts and your paired Telegram chat.',
+  }[tab];
   return <div className="shell">
-    <aside className={menu ? 'sidebar open' : 'sidebar'}>
+    <aside id="workspace-sidebar" className={menu ? 'sidebar open' : 'sidebar'}>
       <Brand/>
       <nav aria-label="Dashboard">{navigation.map(([Icon, label, key]) => <button className={tab === key ? 'nav-active' : ''} aria-current={tab === key ? 'page' : undefined} key={key} onClick={() => navigate(key)}><Icon size={19}/>{label}</button>)}</nav>
-      <div className="account"><span title={user.email} className="truncate">{user.email}</span><button title="Sign out" aria-label="Sign out" disabled={loggingOut} onClick={logOut}><LogOut size={18}/></button></div>
+      <div className="account">
+        <span className="avatar" aria-hidden="true">{user.email.slice(0, 1).toUpperCase()}</span>
+        <span title={user.email} className="truncate">{user.email}</span>
+        <button className="icon-button" title="Sign out" aria-label="Sign out" disabled={loggingOut} onClick={logOut}><LogOut size={17}/></button>
+      </div>
     </aside>
+    {menu && <button type="button" className="nav-backdrop" aria-label="Close menu" onClick={() => setMenu(false)}/>}
     <main className="main">
-      <header className="topbar"><button className="mobile-menu secondary" aria-expanded={menu} onClick={() => setMenu(!menu)}>{menu ? <X size={18}/> : <LayoutDashboard size={18}/>} Menu</button>
-        <div className="breadcrumb"><ChartNoAxesCombined size={17}/> Analytics <span>/</span> {navigation.find(item => item[2] === tab)[1]}</div>
-        {id && trafficTab && <span className={!realtimeEnabled || connected ? 'pill online' : 'pill'}><span className="status-dot"/>{realtimeEnabled ? (connected ? 'Live connection' : 'Reconnecting') : 'Live (15s poll)'}</span>}
+      <header className="topbar">
+        <button className="mobile-menu secondary icon-button" aria-controls="workspace-sidebar" aria-expanded={menu} aria-label={menu ? 'Close navigation' : 'Open navigation'} onClick={() => setMenu(!menu)}>{menu ? <X size={19}/> : <Menu size={19}/>}</button>
+        <div className="breadcrumb"><ChartNoAxesCombined size={17}/> <span>Analytics /</span> {pageLabel}</div>
+        <div className="topbar-actions">
+          {trafficTab && site && <div className="select-icon site-picker"><Globe2 size={16} aria-hidden="true"/>
+            <select aria-label="Website" value={id} onChange={event => setSelected(event.target.value)}>
+              {sites.map(item => <option value={item.trackingId} key={item.trackingId}>{item.name}</option>)}
+            </select>
+          </div>}
+          {id && trafficTab && <span className={!realtimeEnabled || connected ? 'pill online' : 'pill'}><span className="status-dot"/>
+            {realtimeEnabled ? (connected ? 'Live connection' : 'Reconnecting') : 'Live (15s poll)'}
+          </span>}
+        </div>
       </header>
       <div className="content">
-        <div className="page-heading"><div><h1>{tab === 'overview' ? 'Traffic overview' : navigation.find(item => item[2] === tab)[1]}</h1>
-          <p className="muted">{tab === 'overview' ? 'Website performance and audience activity.' : tab === 'live' ? 'See who is browsing as visits happen.' : tab === 'telegram' ? 'Manage visitor alerts and your private Telegram chat.' : 'Manage tracking and installation for your websites.'}</p></div>
-          {trafficTab && sites?.length > 0 && <div className="filters">
-            <select aria-label="Website" value={id} onChange={event => setSelected(event.target.value)}>{sites.map(item => <option value={item.trackingId} key={item.trackingId}>{item.name}</option>)}</select>
-            {tab === 'overview' && <DateControls {...{ range, setRange, custom, setCustom }}/>}
-          </div>}
+        <div className="page-heading"><div><h1>{tab === 'overview' ? 'Traffic overview' : pageLabel}</h1><p className="muted">{description}</p></div>
+          {site && trafficTab && <span className="heading-domain"><Globe2 size={16}/>{new URL(site.origin).host}</span>}
         </div>
         {siteError && <p role="alert" className="error">{siteError}</p>}
         {trafficError && trafficTab && <p role="alert" className="error">{trafficError}</p>}
         {tab === 'websites' ? <Websites sites={sites || []} refresh={refreshSites} openAnalytics={website => { setSelected(website); navigate('overview'); }}/>
           : tab === 'telegram' ? <Telegram api={api} onSignOut={onSignOut}/>
           : !sites ? <section className="panel empty">{siteError ? <button className="secondary" onClick={() => refreshSites().catch(() => {})}>Retry loading websites</button> : 'Loading websites…'}</section>
-          : !id ? <section className="panel welcome"><CircleHelp size={27}/><h2>Connect your first website</h2><p className="muted">Add a website to get its tracking script and start collecting traffic.</p><button className="primary" onClick={() => navigate('websites')}><Plus size={18}/> Add website</button></section>
-          : tab === 'overview' ? <Suspense fallback={<section className="panel empty">Loading traffic…</section>}>
-            <Overview snapshot={currentSnapshot} realtime={realtime} range={range}/>
-          </Suspense> : <Live data={realtime}/>}
+          : !id ? <section className="panel welcome"><span className="metric-icon violet"><Globe2 size={25}/></span><h2>Connect your first website</h2><p className="muted">Add a website to get its tracking script and start collecting traffic.</p><button className="primary" onClick={() => navigate('websites')}><Plus size={18}/> Add website</button></section>
+          : tab === 'overview' ? <>
+            <DateControls {...{ range, setRange, custom, setCustom, compare, setCompare, site }} snapshot={currentSnapshot}/>
+            <Suspense fallback={<section className="panel empty">Loading traffic…</section>}>
+              <Overview snapshot={currentSnapshot} active={realtime?.active} validRange={Boolean(makeRange(range, custom))}/>
+            </Suspense>
+          </> : <Live key={id} data={realtime}/>}
       </div>
     </main>
   </div>;

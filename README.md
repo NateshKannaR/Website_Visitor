@@ -67,6 +67,12 @@ Geography is optional. Provide a local MaxMind GeoLite2 City or GeoIP2 City MMDB
 - **Live** counts distinct visitor IDs with activity in the past 60 seconds. The table displays up to 100 recent visitors from the past 24 hours, including inactive visitors.
 - Disabling a site stops new ingestion and keeps existing reports available. Removing it stops ingestion and hides its reports. Its events age out under the retention policy.
 
+### Explore and export a report
+
+Use the website picker and date controls in **Overview** to choose the report. Switch the trend between unique visitors and page views, or enable **Compare** to see how the four headline metrics changed from the immediately preceding period of the same duration. The comparison uses the retained data available for that website. Expand a breakdown to view up to ten categories, and switch between related reports such as sources and campaigns.
+
+**Export CSV** downloads the selected report with its date bounds, totals, trend, breakdowns, and any enabled comparison. The file contains aggregate data and omits visitor IDs. Under **Live visitors**, search by ID, page, location, device, or browser and filter by activity status. Select a visitor ID to inspect the captured page and session timestamps.
+
 ## Deploy over HTTPS
 
 The Docker Compose configuration runs a single Node service behind Caddy and an authenticated MongoDB instance on a private network. Use a server where Docker Compose is available. Point the analytics hostname at it and open TCP ports 80 and 443 for Caddy’s HTTPS setup.
