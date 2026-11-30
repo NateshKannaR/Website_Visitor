@@ -21,7 +21,7 @@ Observatory collects website traffic and shows it in a separate, authenticated d
 
 ## Run locally
 
-Use Node.js 22.13+ or 24 and MongoDB 8. To start a local test database with Docker:
+Use Node.js 22.13+ or 24 and MongoDB 8. Start a local test database with Docker.
 
 ```sh
 docker run -d --name observatory-mongo -p 127.0.0.1:27017:27017 -v observatory-local:/data/db mongo:8.0
@@ -76,11 +76,13 @@ cp configuration/production.env.example configuration/.env.production
 chmod 600 configuration/.env.production
 ```
 
-Set `APP_DOMAIN` and independent 32-byte hex values for `JWT_SECRET`, `REGISTRATION_KEY`, `MONGO_ROOT_PASSWORD`, and `MONGO_APP_PASSWORD`. Hex passwords can be placed directly in the MongoDB URI. Then run:
+Set `APP_DOMAIN` and independent 32-byte hex values for `JWT_SECRET`, `REGISTRATION_KEY`, `MONGO_ROOT_PASSWORD`, and `MONGO_APP_PASSWORD`. Hex passwords can be placed directly in the MongoDB URI. Start the deployment.
 
 ```sh
 docker compose --env-file configuration/.env.production -f configuration/compose.yaml up -d --build
 ```
+
+If your build network uses a private registry CA, build the app image with `docker build --secret id=npm_ca,src=/path/to/ca.pem .`.
 
 To enable local GeoIP, set `GEOIP_FILE` to an absolute path readable by the container and include `-f configuration/compose.geo.yaml` after the base Compose file argument. Refresh the MMDB periodically and restart the app to load it. Visit `https://YOUR-ANALYTICS-DOMAIN/healthz` to check readiness and the root URL to register. Clear the registration key and recreate the app when registration is finished.
 

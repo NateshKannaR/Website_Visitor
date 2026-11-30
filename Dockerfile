@@ -2,9 +2,10 @@ FROM node:24-bookworm-slim AS build
 WORKDIR /app
 ENV MONGOMS_DISABLE_POSTINSTALL=1
 COPY package*.json ./
-RUN npm ci
 COPY frontend ./frontend
-RUN npm run build && npm prune --omit=dev
+RUN --mount=type=secret,id=npm_ca,target=/run/secrets/npm_ca.pem \
+    if [ -f /run/secrets/npm_ca.pem ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/npm_ca.pem; fi; \
+    npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev --offline --no-audit --no-fund
 
 FROM node:24-bookworm-slim
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
