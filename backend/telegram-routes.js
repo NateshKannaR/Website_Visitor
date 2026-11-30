@@ -1,8 +1,12 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { TelegramBot } from '../database/models.js';
-import { encryptToken, hashPairing, telegramStatus } from './telegram-api.js';
+import { decryptToken, encryptToken, hashPairing, telegramStatus } from './telegram-api.js';
+
+export const webhookSecret = (key, connection) =>
+  createHmac('sha256', key).update('webhook:' + connection).digest('hex');
 
 const defaultPreferences = {
   newVisitor: true, pageView: false, returningVisitor: true, sessionEnded: false, publicPaths: [],
@@ -28,8 +32,28 @@ const present = bot => bot && ({
   preferences: bot.preferences, error: bot.noticeError || bot.pollError || '',
 });
 
-export function mountTelegram(app, owner, { key, request }) {
+export function mountTelegram(app, owner, { key, request, publicUrl = '', webhook = false, worker }) {
   const edits = rateLimit({ windowMs: 60_000, limit: 15, standardHeaders: 'draft-8', legacyHeaders: false });
+  const webhookLimit = rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: 'draft-8', legacyHeaders: false });
+  const useWebhook = Boolean(key && webhook && publicUrl.startsWith('https:') && worker);
+
+  app.post('/api/telegram/webhook/:connection', webhookLimit, async (req, res) => {
+    if (!useWebhook) return res.sendStatus(404);
+    const { connection } = req.params;
+    if (!z.uuid().safeParse(connection).success) return res.sendStatus(404);
+    const provided = req.get('x-telegram-bot-api-secret-token') || '';
+    const expected = webhookSecret(key, connection);
+    const providedBuf = Buffer.from(provided);
+    const expectedBuf = Buffer.from(expected);
+    if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
+      return res.sendStatus(401);
+    }
+    if (req.body && typeof req.body === 'object') {
+      await worker.handleWebhookUpdate(connection, req.body);
+    }
+    return res.json({ ok: true });
+  });
+
   app.use('/api/telegram', owner);
   app.get('/api/telegram', async (req, res) => {
     res.json({ available: Boolean(key), bot: key ? present(await TelegramBot.findOne({ owner: req.owner }).lean()) : null });
@@ -42,18 +66,29 @@ export function mountTelegram(app, owner, { key, request }) {
     const parsed = configuration.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Enter a bot token and, optionally, a numeric private chat ID.' });
     const { token, chatId } = parsed.data;
+    const connection = randomUUID();
     let identity;
     try {
       identity = await request(token, 'getMe');
       if (!identity?.is_bot || !Number.isSafeInteger(identity.id) || !/^[\w]{5,32}$/.test(identity.username || '')) {
         return res.status(422).json({ error: 'Telegram did not return a valid bot.' });
       }
-      const webhook = await request(token, 'getWebhookInfo');
-      if (webhook?.url) return res.status(409).json({ error: 'This bot has a webhook. Use a dedicated bot or remove its existing webhook.' });
+      if (await TelegramBot.exists({ botId: String(identity.id), owner: { $ne: req.owner } })) {
+        return res.status(409).json({ error: 'This bot is already connected to an admin account.' });
+      }
+      if (useWebhook) {
+        await request(token, 'setWebhook', {
+          url: `${publicUrl}/api/telegram/webhook/${connection}`,
+          secret_token: webhookSecret(key, connection),
+          allowed_updates: ['message'],
+        });
+      } else {
+        const info = await request(token, 'getWebhookInfo');
+        if (info?.url) return res.status(409).json({ error: 'This bot has a webhook. Use a dedicated bot or remove its existing webhook.' });
+      }
     } catch (error) {
       return res.status(error.code === 401 ? 422 : 502).json({ error: telegramStatus(error) });
     }
-    const connection = randomUUID();
     const { code, pairingHash, pairingExpiresAt } = pairing();
     try {
       const bot = await TelegramBot.findOneAndUpdate({ owner: req.owner }, {
@@ -89,7 +124,14 @@ export function mountTelegram(app, owner, { key, request }) {
     res.json({ bot: present(bot) });
   });
   app.delete('/api/telegram', async (req, res) => {
-    await TelegramBot.deleteOne({ owner: req.owner });
+    const existing = useWebhook
+      ? await TelegramBot.findOneAndDelete({ owner: req.owner }).select('+encryptedToken connection').lean()
+      : await TelegramBot.deleteOne({ owner: req.owner });
+    if (useWebhook && existing?.encryptedToken) {
+      try {
+        await request(decryptToken(existing.encryptedToken, key, existing.connection), 'deleteWebhook');
+      } catch {}
+    }
     res.sendStatus(204);
   });
 }

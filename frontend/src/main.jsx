@@ -179,6 +179,7 @@ function Dashboard({ user, onSignOut }) {
   const site = sites?.find(item => item.trackingId === selected) || sites?.[0];
   const id = site?.trackingId;
   const trafficTab = tab === 'overview' || tab === 'live';
+  const realtimeEnabled = user.realtime !== false;
   const refreshRef = useRef(null);
   const refreshSites = useCallback(async () => {
     try { setSites(await api('/websites')); setSiteError(''); }
@@ -194,7 +195,7 @@ function Dashboard({ user, onSignOut }) {
   }, [tab, refreshSites]);
 
   useEffect(() => {
-    if (!id || !trafficTab) return;
+    if (!id || !trafficTab || !realtimeEnabled) return;
     const socket = io({ transports: ['websocket', 'polling'] });
     let queued;
     socket.on('connect', () => socket.timeout(5000).emit('website:subscribe', id, (error, status) => {
@@ -209,7 +210,7 @@ function Dashboard({ user, onSignOut }) {
     });
     socket.on('website:changed', () => refreshSites().catch(() => {}));
     return () => { clearTimeout(queued); socket.disconnect(); setConnected(false); };
-  }, [id, trafficTab, refreshSites]);
+  }, [id, trafficTab, realtimeEnabled, refreshSites]);
 
   useEffect(() => {
     if (!id || !trafficTab) return;
@@ -265,7 +266,7 @@ function Dashboard({ user, onSignOut }) {
     <main className="main">
       <header className="topbar"><button className="mobile-menu secondary" aria-expanded={menu} onClick={() => setMenu(!menu)}>{menu ? <X size={18}/> : <LayoutDashboard size={18}/>} Menu</button>
         <div className="breadcrumb"><ChartNoAxesCombined size={17}/> Analytics <span>/</span> {navigation.find(item => item[2] === tab)[1]}</div>
-        {id && trafficTab && <span className={connected ? 'pill online' : 'pill'}><span className="status-dot"/>{connected ? 'Live connection' : 'Reconnecting'}</span>}
+        {id && trafficTab && <span className={!realtimeEnabled || connected ? 'pill online' : 'pill'}><span className="status-dot"/>{realtimeEnabled ? (connected ? 'Live connection' : 'Reconnecting') : 'Live (15s poll)'}</span>}
       </header>
       <div className="content">
         <div className="page-heading"><div><h1>{tab === 'overview' ? 'Traffic overview' : navigation.find(item => item[2] === tab)[1]}</h1>

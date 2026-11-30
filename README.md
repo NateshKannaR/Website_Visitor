@@ -120,6 +120,23 @@ Bot tokens are encrypted with AES-256-GCM and are never returned by the settings
 Telegram receives the first eight characters of the anonymous visitor ID, approximate city and country when available, device, browser, and referrer domain. Paths other than `/` use an opaque label unless explicitly listed under **Public page paths**. Only add exact routes that contain no personal information. Alerts omit page titles, query strings, fragments, and IP addresses. Telegram retains delivered messages under its own policies.
 
 
+## Deploy on Vercel
+
+[vercel.json](vercel.json) builds the Vite dashboard into `frontend/dist` and routes `/api/*`, `/tracker.js`, and `/healthz` to [api/index.js](api/index.js) using Node.js 22+.
+
+1. Ensure your remote MongoDB deployment (such as MongoDB Atlas) allows Vercel's dynamic serverless IPs (`0.0.0.0/0` in Atlas Network Access) and uses TLS.
+2. Configure these Vercel Project Environment Variables:
+   - `MONGODB_URI`: Authenticated MongoDB connection string (for example ending in `/observatory`).
+   - `JWT_SECRET`: Random 32-byte hex key (`openssl rand -hex 32`).
+   - `REGISTRATION_KEY`: Random 32-byte hex key used during initial admin registration (clear and redeploy afterward to close registration).
+   - `TELEGRAM_ENCRYPTION_KEY`: Independent 32-byte hex key (`openssl rand -hex 32`) to enable Telegram alerts and bot commands.
+   - `PUBLIC_URL`: Optional explicit `https://` origin (defaults automatically from `VERCEL_PROJECT_PRODUCTION_URL` / `VERCEL_URL`).
+   - `TRUST_PROXY_HOPS`: Defaults to `1` in [api/index.js](api/index.js).
+3. **Serverless behavior differences vs. standalone Node/Docker:**
+   - The **Live visitors** view refreshes via the dashboard's 15-second REST poll (`Live (15s poll)`) rather than persistent Socket.IO WebSockets.
+   - Telegram uses an HTTPS webhook (`/api/telegram/webhook/:connection`) with a secret token header for pairing and commands, and flushes pending arrival alerts (`newVisitor`, `returningVisitor`, `pageView`) during `POST /api/track` instead of running a continuous `setInterval` loop (`sessionEnded` alerts flush on subsequent invocations rather than on a background timer).
+   - Approximate country, region, and city headers from Vercel (`x-vercel-ip-*`) are passed to the request geography lookup without needing a local MMDB file.
+
 ## Tests
 
 ```sh

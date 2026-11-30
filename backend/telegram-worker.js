@@ -1,4 +1,5 @@
 import { randomUUID, createHmac } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { getDomain } from 'tldts';
 import { Page, TelegramBot, TelegramSession, Website } from '../database/models.js';
 import { ACTIVE_MS, SESSION_MS } from './analytics.js';
@@ -212,9 +213,98 @@ function formatBatch(events, preferences, key) {
   return details.join('\n\n');
 }
 
-export function createTelegramWorker({ key, request, publicUrl, clock = () => new Date() }) {
+export function createTelegramWorker({ key, request, publicUrl, clock = () => new Date(), serverless = false }) {
   let running;
   let timer;
+  const activeLeaseDuration = serverless ? 15_000 : leaseDuration;
+
+  function createSession(bot, filter, token) {
+    const changes = {};
+    const set = (field, value) => { bot[field] = value; changes[field] = value; };
+    async function send(text, site) {
+      // The lease (when used) and connection revision fence workers superseded by a reconnect.
+      if (!await TelegramBot.exists({ ...filter, chatId: bot.chatId, verifiedAt: { $exists: true } })) return false;
+      set('lastSentAt', clock());
+      await request(token, 'sendMessage', {
+        chat_id: bot.chatId, text,
+        link_preview_options: { is_disabled: true },
+        reply_markup: buttons(publicUrl, site),
+      });
+      return true;
+    }
+    function backoff(kind, error) {
+      const failures = (bot[kind + 'Failures'] || 0) + 1;
+      const resumeAt = add(clock(), retryMs(error, failures));
+      set(kind + 'Failures', failures);
+      set(kind + 'Error', telegramStatus(error));
+      set(kind + 'At', resumeAt);
+      if ([401, 403, 429].includes(error.code)) {
+        const other = kind === 'poll' ? 'noticeAt' : 'pollAt';
+        if (!bot[other] || bot[other] < resumeAt) set(other, resumeAt);
+      }
+    }
+    return { changes, set, send, backoff };
+  }
+
+  async function applyUpdates({ bot, filter, updates, now, send, set, webhook = false }) {
+    let offset = updates.length ? bot.nextUpdate : 0;
+    for (const update of updates) {
+      const message = update?.message;
+      const chat = message?.chat;
+      const match = /^\/(start|stats|live|websites|top|help)(?:@([\w]+))?(?:\s+(\S+))?\s*$/i.exec(message?.text || '');
+      const privateChat = chat?.type === 'private' && Number.isSafeInteger(chat.id) && chat.id === message.from?.id;
+      const matchesChat = !bot.chatId || String(chat?.id) === bot.chatId;
+      const command = match?.[1].toLowerCase();
+      const forBot = !match?.[2] || match[2].toLowerCase() === bot.username.toLowerCase();
+      if (privateChat && matchesChat && command && forBot && message.date >= Math.floor((+now - day) / 1000)) {
+        if (!bot.verifiedAt && command === 'start' && bot.pairingExpiresAt > now && matchesPairing(match[3], bot.pairingHash)) {
+          const verifiedAt = clock();
+          const chatId = String(chat.id);
+          const linked = await TelegramBot.updateOne({ ...filter, pairingHash: bot.pairingHash, verifiedAt: { $exists: false } }, {
+            $set: { chatId, verifiedAt }, $unset: { pairingHash: 1, pairingExpiresAt: 1 },
+          });
+          if (linked.modifiedCount) {
+            bot.verifiedAt = verifiedAt;
+            bot.chatId = chatId;
+          }
+        }
+        if (bot.verifiedAt && String(chat.id) === bot.chatId && (command === 'start' || message.date >= Math.floor(+bot.verifiedAt / 1000))) {
+          const elapsed = +clock() - +(bot.lastSentAt || 0);
+          if (elapsed < minSendGap) {
+            if (!webhook) break;
+            await delay(minSendGap - elapsed);
+          }
+          if (!await send(await commandText(command, bot, now, key))) return { aborted: true };
+          if (Number.isSafeInteger(update.update_id)) offset = update.update_id + 1;
+          if (!webhook) break;
+        }
+      }
+      if (Number.isSafeInteger(update.update_id)) offset = update.update_id + 1;
+    }
+    if (!webhook) set('nextUpdate', offset);
+    set('pollAt', add(clock(), pollInterval));
+    set('pollFailures', 0);
+    set('pollError', '');
+    return { aborted: false };
+  }
+
+  async function deliverNotices({ bot, now, send, set, immediate = false }) {
+    const batch = await pendingNotices(bot, now);
+    if (batch.events.length) {
+      if (immediate) {
+        const elapsed = +clock() - +(bot.lastSentAt || 0);
+        if (elapsed < minSendGap) await delay(minSendGap - elapsed);
+      }
+      const firstSite = batch.events[0].site;
+      const site = batch.events.every(event => event.site._id.equals(firstSite._id)) ? firstSite : undefined;
+      if (!await send(formatBatch(batch.events, bot.preferences, key), site)) return { aborted: true };
+    }
+    await batch.acknowledge();
+    set('noticeAt', add(clock(), batch.events.length ? deliveryInterval : pollInterval));
+    set('noticeFailures', 0);
+    set('noticeError', '');
+    return { aborted: false };
+  }
 
   async function processOne() {
     const now = clock();
@@ -222,7 +312,7 @@ export function createTelegramWorker({ key, request, publicUrl, clock = () => ne
     const bot = await TelegramBot.findOneAndUpdate({
       runAt: { $lte: now },
       $or: [{ verifiedAt: { $exists: true } }, { pairingExpiresAt: { $gt: now } }],
-    }, { $set: { runAt: add(now, leaseDuration), lease } }, { sort: { runAt: 1 }, returnDocument: 'after' })
+    }, { $set: { runAt: add(now, activeLeaseDuration), lease } }, { sort: { runAt: 1 }, returnDocument: 'after' })
       .select('+encryptedToken +pairingHash').lean();
     if (!bot) return;
     const filter = { _id: bot._id, connection: bot.connection, lease };
@@ -235,45 +325,13 @@ export function createTelegramWorker({ key, request, publicUrl, clock = () => ne
       }, $unset: { lease: 1 } });
       return;
     }
-    const changes = {};
-    const set = (field, value) => { bot[field] = value; changes[field] = value; };
-    async function send(text, site) {
-      // The lease and connection revision also fence workers that were superseded by a reconnect.
-      if (!await TelegramBot.exists({ ...filter, chatId: bot.chatId, verifiedAt: { $exists: true } })) return false;
-      set('lastSentAt', clock());
-      await request(token, 'sendMessage', {
-        chat_id: bot.chatId, text,
-        link_preview_options: { is_disabled: true },
-        reply_markup: buttons(publicUrl, site),
-      });
-      return true;
-    }
-    function backoff(kind, error) {
-      const failures = bot[kind + 'Failures'] + 1;
-      const resumeAt = add(clock(), retryMs(error, failures));
-      set(kind + 'Failures', failures);
-      set(kind + 'Error', telegramStatus(error));
-      set(kind + 'At', resumeAt);
-      if ([401, 403, 429].includes(error.code)) {
-        const other = kind === 'poll' ? 'noticeAt' : 'pollAt';
-        if (bot[other] < resumeAt) set(other, resumeAt);
-      }
-    }
+    const { changes, set, send, backoff } = createSession(bot, filter, token);
 
     const canSendAt = add(bot.lastSentAt || new Date(0), minSendGap);
     if (bot.verifiedAt && bot.noticeAt < canSendAt) set('noticeAt', canSendAt);
     if (bot.verifiedAt && bot.noticeAt <= now) {
       try {
-        const batch = await pendingNotices(bot, now);
-        if (batch.events.length) {
-          const firstSite = batch.events[0].site;
-          const site = batch.events.every(event => event.site._id.equals(firstSite._id)) ? firstSite : undefined;
-          if (!await send(formatBatch(batch.events, bot.preferences, key), site)) return;
-        }
-        await batch.acknowledge();
-        set('noticeAt', add(clock(), batch.events.length ? deliveryInterval : pollInterval));
-        set('noticeFailures', 0);
-        set('noticeError', '');
+        if ((await deliverNotices({ bot, now, send, set })).aborted) return;
       } catch (error) {
         backoff('notice', error);
       }
@@ -284,40 +342,7 @@ export function createTelegramWorker({ key, request, publicUrl, clock = () => ne
         const updates = await request(token, 'getUpdates', {
           offset: bot.nextUpdate, timeout: 0, limit: 50, allowed_updates: ['message'],
         });
-        let offset = updates.length ? bot.nextUpdate : 0;
-        for (const update of updates) {
-          const message = update.message;
-          const chat = message?.chat;
-          const match = /^\/(start|stats|live|websites|top|help)(?:@([\w]+))?(?:\s+(\S+))?\s*$/i.exec(message?.text || '');
-          const privateChat = chat?.type === 'private' && Number.isSafeInteger(chat.id) && chat.id === message.from?.id;
-          const matchesChat = !bot.chatId || String(chat?.id) === bot.chatId;
-          const command = match?.[1].toLowerCase();
-          const forBot = !match?.[2] || match[2].toLowerCase() === bot.username.toLowerCase();
-          if (privateChat && matchesChat && command && forBot && message.date >= Math.floor((+now - day) / 1000)) {
-            if (!bot.verifiedAt && command === 'start' && bot.pairingExpiresAt > now && matchesPairing(match[3], bot.pairingHash)) {
-              const verifiedAt = clock();
-              const chatId = String(chat.id);
-              const linked = await TelegramBot.updateOne({ ...filter, pairingHash: bot.pairingHash, verifiedAt: { $exists: false } }, {
-                $set: { chatId, verifiedAt }, $unset: { pairingHash: 1, pairingExpiresAt: 1 },
-              });
-              if (linked.modifiedCount) {
-                bot.verifiedAt = verifiedAt;
-                bot.chatId = chatId;
-              }
-            }
-            if (bot.verifiedAt && String(chat.id) === bot.chatId && (command === 'start' || message.date >= Math.floor(+bot.verifiedAt / 1000))) {
-              if (+clock() - +(bot.lastSentAt || 0) < minSendGap) break;
-              if (!await send(await commandText(command, bot, now, key))) return;
-              offset = update.update_id + 1;
-              break;
-            }
-          }
-          offset = update.update_id + 1;
-        }
-        set('nextUpdate', offset);
-        set('pollAt', add(clock(), pollInterval));
-        set('pollFailures', 0);
-        set('pollError', '');
+        if ((await applyUpdates({ bot, filter, updates, now, send, set })).aborted) return;
       } catch (error) {
         backoff('poll', error);
       }
@@ -325,6 +350,74 @@ export function createTelegramWorker({ key, request, publicUrl, clock = () => ne
 
     const runAt = bot.verifiedAt && bot.noticeAt < bot.pollAt ? bot.noticeAt : bot.pollAt;
     await TelegramBot.updateOne(filter, { $set: { ...changes, runAt }, $unset: { lease: 1 } });
+  }
+
+  async function deliverBot(owner) {
+    const now = clock();
+    const lease = randomUUID();
+    const bot = await TelegramBot.findOneAndUpdate({
+      owner,
+      verifiedAt: { $exists: true },
+      $and: [
+        { $or: [{ lease: { $exists: false } }, { runAt: { $lte: now } }] },
+        { $or: [{ noticeFailures: 0 }, { noticeAt: { $lte: now } }] },
+      ],
+    }, { $set: { runAt: add(now, activeLeaseDuration), lease } }, { returnDocument: 'after' })
+      .select('+encryptedToken').lean();
+    if (!bot) return;
+    const filter = { _id: bot._id, connection: bot.connection, lease };
+    let token;
+    try {
+      token = decryptToken(bot.encryptedToken, key, bot.connection);
+    } catch {
+      await TelegramBot.updateOne(filter, { $set: {
+        runAt: add(now, 15 * 60_000), noticeError: 'The token could not be decrypted. Reconnect the bot.',
+      }, $unset: { lease: 1 } });
+      return;
+    }
+    const { changes, set, send, backoff } = createSession(bot, filter, token);
+    let aborted = false;
+    try {
+      const result = await deliverNotices({ bot, now, send, set, immediate: true });
+      aborted = result.aborted;
+    } catch (error) {
+      backoff('notice', error);
+    }
+    if (!aborted) {
+      const runAt = bot.noticeFailures ? bot.noticeAt : clock();
+      await TelegramBot.updateOne(filter, { $set: { ...changes, runAt }, $unset: { lease: 1 } });
+    }
+  }
+
+  async function handleWebhookUpdate(connection, update) {
+    const now = clock();
+    const bot = await TelegramBot.findOne({
+      connection,
+      $or: [{ verifiedAt: { $exists: true } }, { pairingExpiresAt: { $gt: now } }],
+    }).select('+encryptedToken +pairingHash').lean();
+    if (!bot) return false;
+    const filter = { _id: bot._id, connection: bot.connection };
+    let token;
+    try {
+      token = decryptToken(bot.encryptedToken, key, bot.connection);
+    } catch {
+      await TelegramBot.updateOne(filter, { $set: {
+        pollError: 'The token could not be decrypted. Reconnect the bot.',
+      } });
+      return true;
+    }
+    const { changes, set, send, backoff } = createSession(bot, filter, token);
+    let aborted = false;
+    try {
+      const result = await applyUpdates({ bot, filter, updates: [update], now, send, set, webhook: true });
+      aborted = result.aborted;
+    } catch (error) {
+      backoff('poll', error);
+    }
+    if (!aborted && Object.keys(changes).length) {
+      await TelegramBot.updateOne(filter, { $set: changes });
+    }
+    return true;
   }
 
   function runOnce() {
@@ -336,6 +429,8 @@ export function createTelegramWorker({ key, request, publicUrl, clock = () => ne
   }
   return {
     runOnce,
+    deliverBot,
+    handleWebhookUpdate,
     start() { timer ||= setInterval(runOnce, 1000).unref(); },
     async stop() { clearInterval(timer); timer = undefined; await running; },
   };

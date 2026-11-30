@@ -45,10 +45,18 @@ function cleanPath(path) {
 }
 
 export async function createPlatform(config) {
-  const { mongoUri, secret, publicUrl, registrationKey, retentionDays = 90, trustProxy = 0, geoLookup } = config;
+  const {
+    mongoUri, secret, publicUrl, registrationKey, retentionDays = 90,
+    trustProxy = 0, geoLookup, serverless = false, allowedOrigins = [],
+  } = config;
   if (!mongoUri || !secret || Buffer.byteLength(secret) < 32 || !httpUrl(publicUrl) ||
       new URL(publicUrl).origin !== publicUrl || !Number.isInteger(retentionDays) || retentionDays < 1 ||
       !Number.isInteger(trustProxy) || trustProxy < 0) throw new Error('Invalid platform configuration');
+  const dashboardOrigins = new Set([publicUrl]);
+  for (const candidate of allowedOrigins) {
+    const parsed = httpUrl(candidate);
+    if (parsed && parsed.origin === candidate) dashboardOrigins.add(parsed.origin);
+  }
   const telegram = {
     key: config.telegramKey ? parseEncryptionKey(config.telegramKey) : null,
     request: config.telegramRequest || telegramRequest,
@@ -63,12 +71,12 @@ export async function createPlatform(config) {
   let telegramWorker;
   if (telegram.key) {
     await Promise.all([TelegramBot.init(), TelegramSession.init()]);
-    telegramWorker = createTelegramWorker({ ...telegram, publicUrl, clock: config.telegramClock });
-    if (config.startTelegramWorker !== false) server.once('listening', () => telegramWorker.start());
+    telegramWorker = createTelegramWorker({ ...telegram, publicUrl, clock: config.telegramClock, serverless });
+    if (!serverless && config.startTelegramWorker !== false) server.once('listening', () => telegramWorker.start());
     server.once('close', () => { void telegramWorker.stop(); });
   }
-  const io = new Server(server, { serveClient: false, allowRequest: (req, callback) =>
-    callback(null, !req.headers.origin || req.headers.origin === publicUrl),
+  const io = serverless ? null : new Server(server, { serveClient: false, allowRequest: (req, callback) =>
+    callback(null, !req.headers.origin || dashboardOrigins.has(req.headers.origin)),
   });
   const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: publicUrl.startsWith('https:'), path: '/' };
   const tokenOptions = { algorithms: ['HS256'], issuer: 'observatory', audience: 'dashboard' };
@@ -121,7 +129,7 @@ export async function createPlatform(config) {
       const updated = await Page.updateOne({
         ...filter, visitorId, sessionId, lastActivity: { $gte: new Date(+now - SESSION_MS), $lte: new Date(+now - 8000) },
       }, { $max: { lastActivity: now } });
-      if (updated.modifiedCount) io.to(room(site)).emit('activity', { type, trackingId: websiteId });
+      if (updated.modifiedCount) io?.to(room(site)).emit('activity', { type, trackingId: websiteId });
       return res.sendStatus(204);
     }
     const url = httpUrl(rawUrl);
@@ -130,7 +138,7 @@ export async function createPlatform(config) {
     if (/\bbot\b|crawler|spider|headlesschrome|previewbot/i.test(userAgent)) return res.sendStatus(204);
     const ua = UAParser(userAgent);
     const source = httpUrl(referrer);
-    const geo = geoLookup?.(req.ip) || {};
+    const geo = geoLookup?.(req.ip, req) || {};
     const record = {
       ...filter, visitorId, sessionId,
       url: url.origin + cleanPath(url.pathname),
@@ -151,19 +159,24 @@ export async function createPlatform(config) {
     } catch (error) {
       if (error.code !== 11000) throw error;
     }
-    if (inserted?.upsertedCount) io.to(room(site)).emit('activity', { type, trackingId: websiteId });
+    if (inserted?.upsertedCount) {
+      io?.to(room(site)).emit('activity', { type, trackingId: websiteId });
+      if (serverless && telegramWorker && record.telegramQueue) {
+        await telegramWorker.deliverBot(site.owner).catch(() => {});
+      }
+    }
     res.sendStatus(204);
   });
 
   app.use('/api', express.json({ limit: '8kb' }), (req, res, next) => {
-    if (req.get('origin') && req.get('origin') !== publicUrl) return fail(res, 403, 'Invalid dashboard origin.');
+    if (req.get('origin') && !dashboardOrigins.has(req.get('origin'))) return fail(res, 403, 'Invalid dashboard origin.');
     next();
   });
   app.get('/api/auth/config', (_req, res) => res.json({ registration: Boolean(registrationKey) }));
   const authLimit = rateLimit({ windowMs: 15 * 60_000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false });
   function signIn(res, user) {
     const token = jwt.sign({}, secret, { subject: String(user._id), issuer: tokenOptions.issuer, audience: tokenOptions.audience, expiresIn: sessionSeconds });
-    return res.cookie(cookie, token, { ...cookieOptions, maxAge: sessionSeconds * 1000 }).json({ email: user.email });
+    return res.cookie(cookie, token, { ...cookieOptions, maxAge: sessionSeconds * 1000 }).json({ email: user.email, realtime: !serverless });
   }
   app.post('/api/auth/register', authLimit, async (req, res) => {
     const parsed = credentials.safeParse(req.body);
@@ -190,10 +203,10 @@ export async function createPlatform(config) {
   app.post('/api/auth/logout', (_req, res) => res.clearCookie(cookie, cookieOptions).sendStatus(204));
   app.get('/api/auth/me', owner, async (req, res) => {
     const user = await Admin.findById(req.owner).lean();
-    return user ? res.json({ email: user.email }) : fail(res, 401, 'Sign in to continue.');
+    return user ? res.json({ email: user.email, realtime: !serverless }) : fail(res, 401, 'Sign in to continue.');
   });
 
-  mountTelegram(app, owner, telegram);
+  mountTelegram(app, owner, { ...telegram, publicUrl, webhook: serverless, worker: telegramWorker });
 
   app.use('/api/websites', owner);
   app.get('/api/websites', async (req, res) => {
@@ -229,13 +242,13 @@ export async function createPlatform(config) {
     const parsed = z.object({ enabled: z.boolean() }).safeParse(req.body);
     if (!parsed.success) return fail(res, 400, 'Provide a tracking status.');
     await Website.updateOne({ _id: req.site._id, deleted: false }, { $set: parsed.data });
-    io.to(room(req.site)).emit('website:changed');
+    io?.to(room(req.site)).emit('website:changed');
     res.json(parsed.data);
   });
   app.delete('/api/websites/:trackingId', async (req, res) => {
     await Website.updateOne({ _id: req.site._id }, { $set: { deleted: true, enabled: false } });
-    io.to(room(req.site)).emit('website:changed');
-    io.in(room(req.site)).socketsLeave(room(req.site));
+    io?.to(room(req.site)).emit('website:changed');
+    io?.in(room(req.site)).socketsLeave(room(req.site));
     res.sendStatus(204);
   });
   app.get('/api/websites/:trackingId/live', async (req, res) => res.json(await live(req.site)));
@@ -254,33 +267,37 @@ export async function createPlatform(config) {
     res.json(rows);
   });
 
-  io.use((socket, next) => {
-    try {
-      const claims = identify(socket.request);
-      socket.data.owner = claims.sub;
-      socket.data.expiry = claims.exp;
-      next();
-    } catch { next(new Error('Authentication required')); }
-  });
-  io.on('connection', socket => {
-    const expiry = setTimeout(() => socket.disconnect(true), Math.max(0, socket.data.expiry * 1000 - Date.now()));
-    socket.on('disconnect', () => clearTimeout(expiry));
-    socket.on('website:subscribe', async (id, ack) => {
-      if (typeof ack !== 'function') return;
+  if (io) {
+    io.use((socket, next) => {
       try {
-        if (!z.uuid().safeParse(id).success) return ack({ ok: false });
-        const site = await Website.findOne({ trackingId: id, owner: socket.data.owner, deleted: false }).lean();
-        if (!site) return ack({ ok: false });
-        for (const joined of socket.rooms) if (joined.startsWith('website:')) await socket.leave(joined);
-        await socket.join(room(site));
-        ack({ ok: true });
-      } catch { ack({ ok: false }); }
+        const claims = identify(socket.request);
+        socket.data.owner = claims.sub;
+        socket.data.expiry = claims.exp;
+        next();
+      } catch { next(new Error('Authentication required')); }
     });
-  });
+    io.on('connection', socket => {
+      const expiry = setTimeout(() => socket.disconnect(true), Math.max(0, socket.data.expiry * 1000 - Date.now()));
+      socket.on('disconnect', () => clearTimeout(expiry));
+      socket.on('website:subscribe', async (id, ack) => {
+        if (typeof ack !== 'function') return;
+        try {
+          if (!z.uuid().safeParse(id).success) return ack({ ok: false });
+          const site = await Website.findOne({ trackingId: id, owner: socket.data.owner, deleted: false }).lean();
+          if (!site) return ack({ ok: false });
+          for (const joined of socket.rooms) if (joined.startsWith('website:')) await socket.leave(joined);
+          await socket.join(room(site));
+          ack({ ok: true });
+        } catch { ack({ ok: false }); }
+      });
+    });
+  }
 
   app.use('/api', (_req, res) => fail(res, 404, 'API route not found.'));
-  app.use(express.static(resolve(root, 'frontend/dist')));
-  app.get(/.*/, (_req, res) => res.sendFile(resolve(root, 'frontend/dist/index.html')));
+  if (!serverless) {
+    app.use(express.static(resolve(root, 'frontend/dist')));
+    app.get(/.*/, (_req, res) => res.sendFile(resolve(root, 'frontend/dist/index.html')));
+  }
   app.use((error, _req, res, next) => {
     if (res.headersSent) return next(error);
     if (error.type === 'entity.too.large') return fail(res, 413, 'Request is too large.');
@@ -288,7 +305,7 @@ export async function createPlatform(config) {
     console.error('Request failed', error.name, error.code || '');
     return fail(res, 500, 'An internal error occurred.');
   });
-  return { server, io, telegramWorker };
+  return { app, server, io, telegramWorker };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
