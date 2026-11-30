@@ -1,0 +1,107 @@
+# Observatory
+
+Observatory collects website traffic and shows it in a separate, authenticated dashboard. Every metric comes from stored tracking events. An empty dashboard remains empty until a connected website sends traffic.
+
+## Architecture
+
+1. **Tracker.** A dependency-free JavaScript file runs on each connected website. It creates a random first-party visitor ID and a tab session ID, records page views, and sends a heartbeat every 15 seconds while the page is visible. It supports full page navigation and History API navigation.
+2. **Ingestion.** Express validates payloads, the exact browser origin, and the website’s tracking ID. It recognizes common bot user agents, throttles heartbeat updates, rate-limits requests per client IP, and stores each page view once using a compound unique index.
+3. **Storage.** MongoDB stores accounts, websites, and page views. Each view records session and visitor IDs, normalized page and referrer, browser, OS, device type, timestamps, and optional city-level geography. A TTL index expires page-view documents. Analytics use indexed, website-scoped queries.
+4. **Authentication and live updates.** bcrypt hashes passwords. Express issues an eight-hour JWT in an HTTP-only, SameSite cookie. HTTPS sets the Secure flag. Socket.IO checks the same cookie during connection and verifies ownership before joining a website room. The dashboard fetches a fresh snapshot on activity events and periodically reconciles activity expiration and reconnects.
+5. **Dashboard.** React, Tailwind CSS, and Recharts power a responsive overview, live visitor table, and website management. Express serves the built dashboard on the same origin as the admin API.
+
+| Directory | Contents |
+| --- | --- |
+| `frontend/` | Dashboard, Vite, Tailwind CSS and Recharts |
+| `backend/` | Express, Socket.IO, authentication, ingestion, reporting |
+| `tracker/` | Embeddable browser script |
+| `database/` | MongoDB schemas and indexes |
+| `configuration/` | Deployment, TLS proxy, optional geography and MongoDB initialization |
+| `test/` | Tracker, authentication, realtime isolation and analytics integration test |
+
+## Run locally
+
+Use Node.js 22.13+ or 24 and MongoDB 8. To start a local test database with Docker:
+
+```sh
+docker run -d --name observatory-mongo -p 127.0.0.1:27017:27017 -v observatory-local:/data/db mongo:8.0
+npm ci
+cp .env.example .env
+openssl rand -hex 32
+openssl rand -hex 32
+```
+
+Set `JWT_SECRET` and `REGISTRATION_KEY` in `.env` to the two generated values. Keep both private.
+
+```sh
+npm run build
+npm start
+```
+
+Open `http://localhost:3000`. Choose **Create an admin account** and enter the registration key. Clear `REGISTRATION_KEY` and restart after provisioning administrators to close registration. For frontend development, set `PUBLIC_URL=http://localhost:5173` in `.env`, run `npm start` for the backend and `npm run dev` for the frontend, and open the Vite URL. Use the matching public URL as the tracker script origin.
+
+You can use a remote MongoDB deployment instead by setting `MONGODB_URI` to an authenticated connection string with access to the Observatory database and permission to create indexes. Use TLS for remote database connections.
+
+## Connect a website
+
+1. Open **Websites**, add a name, and enter its exact origin such as `https://www.example.com`. Protocol, hostname, and non-default port are significant. Register each distinct origin separately.
+2. Copy the generated code and insert it in the published site before the closing head tag. Choose whether your implementation requires prior consent. The dashboard enables consent gating in its generated snippet by default.
+3. For consent-gated tracking, call `window.VisitorTracker.setConsent(true)` from your consent manager after the tracker has loaded and the visitor has opted in. Repeat after full page loads while consent remains valid. Call `window.VisitorTracker.setConsent(false)` on withdrawal to stop collection and clear the stored identifiers.
+4. Open the website in a separate browser tab. Switch to **Live visitors** and select the site. The visit should appear without a refresh. Navigate to another page to observe the updated current page. Close or hide the publisher tab to let the visitor become inactive after 60 seconds plus the reconciliation interval.
+5. If your website uses a Content Security Policy, allow the analytics origin in both `script-src` and `connect-src`. Use an HTTPS analytics endpoint for HTTPS publishers.
+
+```html
+<script defer src="https://analytics.example.com/tracker.js"
+  data-website-id="YOUR_WEBSITE_ID" data-consent="required"></script>
+```
+
+For sites permitted to begin tracking immediately, omit `data-consent="required"`. To limit collection on sites with personal data in route paths or titles, set `data-track-path="false"` and/or `data-track-title="false"`, or omit the tracker from those routes. Use the same settings across navigation. The tracker respects Global Privacy Control and Do Not Track and discards query strings and fragments before transmission. It sends only the referrer origin and never reads forms, credentials, or precise location. The server drops obvious email addresses from titles and redacts common identifier patterns in paths. Paths and titles remain publisher-controlled and can contain sensitive text, so use the explicit controls where relevant. The application uses the request IP briefly for rate limits and optional local GeoIP without storing the IP in MongoDB. Review any proxy or infrastructure logs separately.
+
+Geography is optional. Provide a local MaxMind GeoLite2 City or GeoIP2 City MMDB via `GEOIP_DB`. Country, region, and city are approximate, subject to data coverage, and shown as Unknown when unavailable. Configure trusted proxy hops only when the application is directly reachable exclusively through the configured proxy chain.
+
+## Reading the metrics
+
+- **Total visits** counts distinct tab sessions represented by page views in the selected range. A session rolls over after 30 minutes without visible activity. **Unique visitors** counts distinct random browser identifiers. Browser storage resets, different browsers, and consent changes can change that identifier.
+- **New and returning** compares a visitor’s selected-range page views with earlier views still retained in MongoDB. **Average duration** spans the earliest tracked page entry in the range to the last recorded activity for those session views. Visible heartbeats approximate presence and can miss the final seconds.
+- **Visitor trend** counts unique visitor IDs per UTC interval. A visitor can appear in several intervals. Custom date filters use inclusive UTC calendar dates. **Breakdowns** count page views and show the leading categories.
+- **Live** counts distinct visitor IDs with activity in the past 60 seconds. The table displays up to 100 recent visitors from the past 24 hours, including inactive visitors.
+- Disabling a site stops new ingestion and keeps existing reports available. Removing it stops ingestion and hides its reports. Its events age out under the retention policy.
+
+## Deploy over HTTPS
+
+The Docker Compose configuration runs a single Node service behind Caddy and an authenticated MongoDB instance on a private network. Use a server where Docker Compose is available. Point the analytics hostname at it and open TCP ports 80 and 443 for Caddy’s HTTPS setup.
+
+```sh
+cp configuration/production.env.example configuration/.env.production
+chmod 600 configuration/.env.production
+```
+
+Set `APP_DOMAIN` and independent 32-byte hex values for `JWT_SECRET`, `REGISTRATION_KEY`, `MONGO_ROOT_PASSWORD`, and `MONGO_APP_PASSWORD`. Hex passwords can be placed directly in the MongoDB URI. Then run:
+
+```sh
+docker compose --env-file configuration/.env.production -f configuration/compose.yaml up -d --build
+```
+
+To enable local GeoIP, set `GEOIP_FILE` to an absolute path readable by the container and include `-f configuration/compose.geo.yaml` after the base Compose file argument. Refresh the MMDB periodically and restart the app to load it. Visit `https://YOUR-ANALYTICS-DOMAIN/healthz` to check readiness and the root URL to register. Clear the registration key and recreate the app when registration is finished.
+
+Keep the MongoDB data volume backed up and monitor database and application capacity. MongoDB initialization creates the app account when the volume is first initialized. Changing credentials for an existing volume also requires rotating the corresponding MongoDB user passwords. `RETENTION_DAYS` applies to newly written page views. Existing records keep their original expiration timestamp.
+
+The supplied configuration uses one app instance. Multi-instance deployment requires a shared Socket.IO adapter and rate-limit store, and sticky routing when Socket.IO long-polling is enabled. Browser origin checks and deduplication reduce accidental and casual abuse. An automated client can forge an Origin header, so public tracking credentials should be treated as public and high-abuse deployments should add edge traffic controls.
+
+## Tests
+
+```sh
+npm test
+```
+
+The command builds the dashboard, starts a disposable real MongoDB process, creates two admin accounts, loads the served tracker in a DOM runtime at a different origin, and verifies consent, page views, heartbeats, duplicate suppression, wrong-origin rejection, live room isolation, analytics, activity expiration, and website controls. It also runs the production dashboard bundle and checks that a tracker event updates the live visitor table without reloading. The first run downloads a MongoDB binary. To use your own test-only MongoDB instance, set `TEST_MONGODB_URI` to a fresh database dedicated to tests.
+
+## REST endpoints
+
+| Purpose | Endpoints |
+| --- | --- |
+| Authentication | `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` |
+| Websites | `GET/POST /api/websites`, `PATCH/DELETE /api/websites/:trackingId` |
+| Ingestion | `POST /api/track` with page or heartbeat event |
+| Reports | `GET /api/websites/:trackingId/{analytics,live,pageviews}` |
+| Live events | Socket.IO `website:subscribe` and `activity`, plus REST live snapshots |

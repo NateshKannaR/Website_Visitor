@@ -1,0 +1,299 @@
+import express from 'express';
+import helmet from 'helmet';
+import { rateLimit } from 'express-rate-limit';
+import { createServer } from 'node:http';
+import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
+import mongoose from 'mongoose';
+import bcrypt from 'bcrypt';
+import jwt from 'jsonwebtoken';
+import { z } from 'zod';
+import { Server } from 'socket.io';
+import { UAParser } from 'ua-parser-js';
+import { Admin, Website, Page } from '../database/models.js';
+import { analytics, live, SESSION_MS } from './analytics.js';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const cookie = 'observatory_session';
+const sessionSeconds = 8 * 3600;
+const credentials = z.object({ email: z.email().max(254).transform(value => value.toLowerCase()), password: z.string().min(12).refine(value => Buffer.byteLength(value) <= 72), invite: z.string().max(512).optional() });
+const trackEvent = z.object({
+  type: z.enum(['page', 'heartbeat']), websiteId: z.uuid(), visitorId: z.uuid(), sessionId: z.uuid(), viewId: z.uuid(),
+  url: z.string().max(2048).optional(), title: z.string().max(250).optional(), referrer: z.string().max(2048).optional(),
+});
+const fail = (res, status, message) => res.status(status).json({ error: message });
+
+function httpUrl(value) {
+  try {
+    const url = new URL(value);
+    if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) return url;
+  } catch {}
+  return null;
+}
+
+function cleanPath(path) {
+  return path.split('/').map(part => {
+    let decoded;
+    try { decoded = decodeURIComponent(part); } catch { return '[redacted]'; }
+    return /@|\d{6,}|[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}/i.test(decoded) ||
+      decoded.length > 80 ? '[redacted]' : part;
+  }).join('/');
+}
+
+export async function createPlatform(config) {
+  const { mongoUri, secret, publicUrl, registrationKey, retentionDays = 90, trustProxy = 0, geoLookup } = config;
+  if (!mongoUri || !secret || Buffer.byteLength(secret) < 32 || !httpUrl(publicUrl) ||
+      new URL(publicUrl).origin !== publicUrl || !Number.isInteger(retentionDays) || retentionDays < 1 ||
+      !Number.isInteger(trustProxy) || trustProxy < 0) throw new Error('Invalid platform configuration');
+  await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 8000 });
+  await Promise.all([Admin.init(), Website.init(), Page.init()]);
+
+  const app = express();
+  if (trustProxy) app.set('trust proxy', trustProxy);
+  app.disable('x-powered-by');
+  const server = createServer(app);
+  const io = new Server(server, { serveClient: false, allowRequest: (req, callback) =>
+    callback(null, !req.headers.origin || req.headers.origin === publicUrl),
+  });
+  const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: publicUrl.startsWith('https:'), path: '/' };
+  const tokenOptions = { algorithms: ['HS256'], issuer: 'observatory', audience: 'dashboard' };
+  const room = site => `website:${site._id}`;
+  const dummyHash = await bcrypt.hash(randomUUID(), 12);
+  function identify(req) {
+    const token = (req.headers.cookie || '').split(';').map(value => value.trim()).find(value => value.startsWith(cookie + '='))?.slice(cookie.length + 1);
+    return jwt.verify(token, secret, tokenOptions);
+  }
+  const owner = (req, res, next) => {
+    try { req.owner = identify(req).sub; } catch { return fail(res, 401, 'Sign in to continue.'); }
+    next();
+  };
+
+  app.use(helmet({
+    crossOriginResourcePolicy: { policy: 'same-origin' },
+    contentSecurityPolicy: { directives: { 'upgrade-insecure-requests': publicUrl.startsWith('https:') ? [] : null } },
+    strictTransportSecurity: publicUrl.startsWith('https:') ? undefined : false,
+  }));
+  app.get('/healthz', (_req, res) => res.status(mongoose.connection.readyState === 1 ? 200 : 503).json({ ready: mongoose.connection.readyState === 1 }));
+  app.get('/tracker.js', (_req, res) => {
+    res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.sendFile(resolve(root, 'tracker/tracker.js'), { maxAge: '5m' });
+  });
+  app.use('/api', (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
+  const ingestLimit = rateLimit({ windowMs: 60_000, limit: 600, standardHeaders: 'draft-8', legacyHeaders: false });
+  app.use('/api/track', (req, res, next) => {
+    const origin = req.get('origin');
+    if (!origin || httpUrl(origin)?.origin !== origin) return fail(res, 403, 'A valid origin is required.');
+    res.vary('Origin').set({
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Methods': 'POST',
+      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Max-Age': '600',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+    });
+    next();
+  });
+  app.options('/api/track', (_req, res) => res.sendStatus(204));
+  app.post('/api/track', ingestLimit, express.json({ limit: '5kb' }), async (req, res) => {
+    if (req.get('sec-gpc') === '1' || req.get('dnt') === '1') return res.sendStatus(204);
+    const parsed = trackEvent.safeParse(req.body);
+    if (!parsed.success) return fail(res, 400, 'Invalid tracking event.');
+    const { type, websiteId, viewId, visitorId, sessionId, url: rawUrl, title, referrer } = parsed.data;
+    const site = await Website.findOne({ trackingId: websiteId, origin: req.get('origin'), enabled: true, deleted: false }).lean();
+    if (!site) return fail(res, 403, 'Tracking is unavailable for this origin.');
+    const now = new Date();
+    const filter = { website: site._id, viewId };
+    if (type === 'heartbeat') {
+      const updated = await Page.updateOne({
+        ...filter, visitorId, sessionId, lastActivity: { $gte: new Date(+now - SESSION_MS), $lte: new Date(+now - 8000) },
+      }, { $max: { lastActivity: now } });
+      if (updated.modifiedCount) io.to(room(site)).emit('activity', { type, trackingId: websiteId });
+      return res.sendStatus(204);
+    }
+    const url = httpUrl(rawUrl);
+    if (!url || url.origin !== site.origin) return fail(res, 400, 'The page origin must match the website.');
+    const userAgent = req.get('user-agent') || '';
+    if (/\bbot\b|crawler|spider|headlesschrome|previewbot/i.test(userAgent)) return res.sendStatus(204);
+    const ua = UAParser(userAgent);
+    const source = httpUrl(referrer);
+    const geo = geoLookup?.(req.ip) || {};
+    const record = {
+      ...filter, visitorId, sessionId,
+      url: url.origin + cleanPath(url.pathname),
+      title: (title || '').replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[redacted]'),
+      source: source && source.origin !== site.origin ? source.hostname : 'Direct',
+      browser: ua.browser.name || 'Unknown', os: ua.os.name || 'Unknown',
+      device: ua.device.type === 'tablet' ? 'Tablet' : ua.device.type === 'mobile' ? 'Mobile' : ua.device.type || 'Desktop',
+      country: geo.country, region: geo.region, city: geo.city,
+      enteredAt: now, lastActivity: now, expiresAt: new Date(+now + retentionDays * 86_400_000),
+    };
+    let inserted;
+    try {
+      inserted = await Page.updateOne(filter, { $setOnInsert: record }, { upsert: true });
+    } catch (error) {
+      if (error.code !== 11000) throw error;
+    }
+    if (inserted?.upsertedCount) io.to(room(site)).emit('activity', { type, trackingId: websiteId });
+    res.sendStatus(204);
+  });
+
+  app.use('/api', express.json({ limit: '8kb' }), (req, res, next) => {
+    if (req.get('origin') && req.get('origin') !== publicUrl) return fail(res, 403, 'Invalid dashboard origin.');
+    next();
+  });
+  app.get('/api/auth/config', (_req, res) => res.json({ registration: Boolean(registrationKey) }));
+  const authLimit = rateLimit({ windowMs: 15 * 60_000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false });
+  function signIn(res, user) {
+    const token = jwt.sign({}, secret, { subject: String(user._id), issuer: tokenOptions.issuer, audience: tokenOptions.audience, expiresIn: sessionSeconds });
+    return res.cookie(cookie, token, { ...cookieOptions, maxAge: sessionSeconds * 1000 }).json({ email: user.email });
+  }
+  app.post('/api/auth/register', authLimit, async (req, res) => {
+    const parsed = credentials.safeParse(req.body);
+    if (!parsed.success) return fail(res, 400, 'Enter a valid email and a password of 12–72 bytes.');
+    const { email, password, invite } = parsed.data;
+    const digest = value => createHash('sha256').update(value).digest();
+    if (!registrationKey || !invite || !timingSafeEqual(digest(invite), digest(registrationKey))) return fail(res, 403, 'Registration requires a valid invite key.');
+    try {
+      return signIn(res, await Admin.create({ email, passwordHash: await bcrypt.hash(password, 12) }));
+    } catch (error) {
+      if (error.code === 11000) return fail(res, 409, 'Account could not be created with that email.');
+      throw error;
+    }
+  });
+  app.post('/api/auth/login', authLimit, async (req, res) => {
+    const parsed = credentials.safeParse(req.body);
+    if (!parsed.success) return fail(res, 400, 'Enter a valid email and password.');
+    const { email, password } = parsed.data;
+    const user = await Admin.findOne({ email }).select('+passwordHash');
+    const valid = await bcrypt.compare(password, user?.passwordHash || dummyHash);
+    if (!user || !valid) return fail(res, 401, 'Invalid email or password.');
+    return signIn(res, user);
+  });
+  app.post('/api/auth/logout', (_req, res) => res.clearCookie(cookie, cookieOptions).sendStatus(204));
+  app.get('/api/auth/me', owner, async (req, res) => {
+    const user = await Admin.findById(req.owner).lean();
+    return user ? res.json({ email: user.email }) : fail(res, 401, 'Sign in to continue.');
+  });
+
+  app.use('/api/websites', owner);
+  app.get('/api/websites', async (req, res) => {
+    const sites = await Website.find({ owner: req.owner, deleted: false }).sort({ createdAt: -1 }).select('-owner -__v -deleted').lean();
+    const withStatus = await Promise.all(sites.map(async site => {
+      const latest = await Page.findOne({ website: site._id }).sort({ lastActivity: -1 })
+        .select('lastActivity -_id').lean();
+      return { ...site, lastSeen: latest?.lastActivity ?? null };
+    }));
+    res.json(withStatus);
+  });
+  app.post('/api/websites', async (req, res) => {
+    const parsed = z.object({ name: z.string().trim().min(1).max(80), domain: z.string().trim().min(1).max(300) }).safeParse(req.body);
+    if (!parsed.success) return fail(res, 400, 'Enter a website name and domain.');
+    const { name, domain } = parsed.data;
+    const url = httpUrl(domain.includes('://') ? domain : 'https://' + domain);
+    if (!url || url.pathname !== '/' || url.search || url.hash || url.hostname.includes('*')) return fail(res, 400, 'Enter an exact website origin, without a path.');
+    try {
+      const site = await Website.create({ owner: req.owner, name, origin: url.origin, trackingId: randomUUID() });
+      res.status(201).json({ _id: site._id, name, origin: site.origin, trackingId: site.trackingId, enabled: true });
+    } catch (error) {
+      if (error.code === 11000) return fail(res, 409, 'This website is already connected.');
+      throw error;
+    }
+  });
+  app.param('trackingId', async (req, res, next, id) => {
+    if (!z.uuid().safeParse(id).success) return fail(res, 404, 'Website not found.');
+    req.site = await Website.findOne({ owner: req.owner, trackingId: id, deleted: false }).lean();
+    if (!req.site) return fail(res, 404, 'Website not found.');
+    next();
+  });
+  app.patch('/api/websites/:trackingId', async (req, res) => {
+    const parsed = z.object({ enabled: z.boolean() }).safeParse(req.body);
+    if (!parsed.success) return fail(res, 400, 'Provide a tracking status.');
+    await Website.updateOne({ _id: req.site._id, deleted: false }, { $set: parsed.data });
+    io.to(room(req.site)).emit('website:changed');
+    res.json(parsed.data);
+  });
+  app.delete('/api/websites/:trackingId', async (req, res) => {
+    await Website.updateOne({ _id: req.site._id }, { $set: { deleted: true, enabled: false } });
+    io.to(room(req.site)).emit('website:changed');
+    io.in(room(req.site)).socketsLeave(room(req.site));
+    res.sendStatus(204);
+  });
+  app.get('/api/websites/:trackingId/live', async (req, res) => res.json(await live(req.site)));
+  app.get('/api/websites/:trackingId/analytics', async (req, res) => {
+    const input = z.object({ from: z.iso.datetime().optional(), to: z.iso.datetime().optional(), unit: z.enum(['hour', 'day', 'week', 'month']).default('day') }).safeParse(req.query);
+    if (!input.success) return fail(res, 400, 'Invalid date range or interval.');
+    const to = input.data.to ? new Date(input.data.to) : new Date();
+    const from = input.data.from ? new Date(input.data.from) : new Date(+to - 7 * 86_400_000);
+    const span = +to - +from;
+    if (span <= 0 || span > 366 * 86_400_000 || (input.data.unit === 'hour' && span > 31 * 86_400_000)) return fail(res, 400, 'Choose a supported date range.');
+    res.json(await analytics(req.site, from, to, input.data.unit));
+  });
+  app.get('/api/websites/:trackingId/pageviews', async (req, res) => {
+    const rows = await Page.find({ website: req.site._id }).sort({ enteredAt: -1 }).limit(100)
+      .select('url title source visitorId sessionId enteredAt lastActivity -_id').lean();
+    res.json(rows);
+  });
+
+  io.use((socket, next) => {
+    try {
+      const claims = identify(socket.request);
+      socket.data.owner = claims.sub;
+      socket.data.expiry = claims.exp;
+      next();
+    } catch { next(new Error('Authentication required')); }
+  });
+  io.on('connection', socket => {
+    const expiry = setTimeout(() => socket.disconnect(true), Math.max(0, socket.data.expiry * 1000 - Date.now()));
+    socket.on('disconnect', () => clearTimeout(expiry));
+    socket.on('website:subscribe', async (id, ack) => {
+      if (typeof ack !== 'function') return;
+      try {
+        if (!z.uuid().safeParse(id).success) return ack({ ok: false });
+        const site = await Website.findOne({ trackingId: id, owner: socket.data.owner, deleted: false }).lean();
+        if (!site) return ack({ ok: false });
+        for (const joined of socket.rooms) if (joined.startsWith('website:')) await socket.leave(joined);
+        await socket.join(room(site));
+        ack({ ok: true });
+      } catch { ack({ ok: false }); }
+    });
+  });
+
+  app.use('/api', (_req, res) => fail(res, 404, 'API route not found.'));
+  app.use(express.static(resolve(root, 'frontend/dist')));
+  app.get(/.*/, (_req, res) => res.sendFile(resolve(root, 'frontend/dist/index.html')));
+  app.use((error, _req, res, next) => {
+    if (res.headersSent) return next(error);
+    if (error.type === 'entity.too.large') return fail(res, 413, 'Request is too large.');
+    if (error.type === 'entity.parse.failed') return fail(res, 400, 'Invalid JSON.');
+    console.error('Request failed', error.name, error.code || '');
+    return fail(res, 500, 'An internal error occurred.');
+  });
+  return { server, io };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    let geoLookup;
+    if (process.env.GEOIP_DB) {
+      const { default: maxmind } = await import('maxmind');
+      const reader = await maxmind.open(process.env.GEOIP_DB);
+      geoLookup = ip => {
+        const result = reader.get(ip.replace(/^::ffff:/, ''));
+        return { country: result?.country?.names.en, region: result?.subdivisions?.[0]?.names.en, city: result?.city?.names.en };
+      };
+    }
+    const { server, io } = await createPlatform({
+      mongoUri: process.env.MONGODB_URI, secret: process.env.JWT_SECRET,
+      publicUrl: process.env.PUBLIC_URL, registrationKey: process.env.REGISTRATION_KEY,
+      retentionDays: Number(process.env.RETENTION_DAYS || 90),
+      trustProxy: Number(process.env.TRUST_PROXY_HOPS || 0), geoLookup,
+    });
+    server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1', () => console.log('Observatory is listening.'));
+    for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
+      io.close(async () => { await mongoose.disconnect(); process.exit(0); });
+    });
+  } catch (error) {
+    console.error('Startup failed:', error.message);
+    process.exit(1);
+  }
+}

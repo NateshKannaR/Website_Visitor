@@ -1,0 +1,6 @@
+services:
+  app:
+    environment:
+      GEOIP_DB: /geo/city.mmdb
+    volumes:
+      - ${GEOIP_FILE:?Set GEOIP_FILE}:/geo/city.mmdb:ro
