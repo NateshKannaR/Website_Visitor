@@ -2,6 +2,7 @@ import express from 'express';
 import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
 import { createServer } from 'node:http';
+import { isIP } from 'node:net';
 import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
@@ -11,7 +12,7 @@ import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { Server } from 'socket.io';
 import { UAParser } from 'ua-parser-js';
-import { Admin, Website, Page, TelegramBot, TelegramSession } from '../database/models.js';
+import { Admin, Website, Page, VisitorAddress, TelegramBot, TelegramSession } from '../database/models.js';
 import { analytics, live, SESSION_MS } from './analytics.js';
 import { parseEncryptionKey, telegramRequest } from './telegram-api.js';
 import { mountTelegram, notificationConnection } from './telegram-routes.js';
@@ -70,7 +71,7 @@ export async function createPlatform(config) {
     request: config.telegramRequest || telegramRequest,
   };
   await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 8000 });
-  await Promise.all([Admin.init(), Website.init(), Page.init()]);
+  await Promise.all([Admin.init(), Website.init(), Page.init(), VisitorAddress.init()]);
 
   const app = express();
   if (trustProxy) app.set('trust proxy', trustProxy);
@@ -153,7 +154,6 @@ export async function createPlatform(config) {
                 owner: site.owner,
                 site,
                 page: current || flipped,
-                elapsedSeconds: Math.floor((+now - +earliest.enteredAt) / 1000),
               }).catch(() => {});
             }
           }
@@ -195,6 +195,19 @@ export async function createPlatform(config) {
       if (error.code !== 11000) throw error;
     }
     if (inserted?.upsertedCount) {
+      if (site.ipCollectionKey) {
+        const observed = req.ip?.split('%')[0];
+        const mapped = observed?.toLowerCase().startsWith('::ffff:') && observed.slice(7);
+        const address = isIP(mapped || '') === 4 ? mapped : observed;
+        if (isIP(address || '')) {
+          await VisitorAddress.create({
+            _id: inserted.upsertedId,
+            collectionKey: site.ipCollectionKey,
+            address,
+            expiresAt: new Date(+now + 86_400_000),
+          }).catch(() => console.error('Visitor address could not be stored.'));
+        }
+      }
       io?.to(room(site)).emit('activity', { type, trackingId: websiteId });
       if (serverless && telegramWorker && record.telegramQueue) {
         await telegramWorker.deliverBot(site.owner).catch(() => {});
@@ -246,10 +259,10 @@ export async function createPlatform(config) {
   app.use('/api/websites', owner);
   app.get('/api/websites', async (req, res) => {
     const sites = await Website.find({ owner: req.owner, deleted: false }).sort({ createdAt: -1 }).select('-owner -__v -deleted').lean();
-    const withStatus = await Promise.all(sites.map(async site => {
+    const withStatus = await Promise.all(sites.map(async ({ ipCollectionKey, ...site }) => {
       const latest = await Page.findOne({ website: site._id }).sort({ lastActivity: -1 })
         .select('lastActivity -_id').lean();
-      return { ...site, lastSeen: latest?.lastActivity ?? null };
+      return { ...site, collectIp: Boolean(ipCollectionKey), lastSeen: latest?.lastActivity ?? null };
     }));
     res.json(withStatus);
   });
@@ -261,7 +274,7 @@ export async function createPlatform(config) {
     if (!url || url.pathname !== '/' || url.search || url.hash || url.hostname.includes('*')) return fail(res, 400, 'Enter an exact website origin, without a path.');
     try {
       const site = await Website.create({ owner: req.owner, name, origin: url.origin, trackingId: randomUUID() });
-      res.status(201).json({ _id: site._id, name, origin: site.origin, trackingId: site.trackingId, enabled: true });
+      res.status(201).json({ _id: site._id, name, origin: site.origin, trackingId: site.trackingId, enabled: true, collectIp: false });
     } catch (error) {
       if (error.code === 11000) return fail(res, 409, 'This website is already connected.');
       throw error;
@@ -274,9 +287,18 @@ export async function createPlatform(config) {
     next();
   });
   app.patch('/api/websites/:trackingId', async (req, res) => {
-    const parsed = z.object({ enabled: z.boolean() }).safeParse(req.body);
-    if (!parsed.success) return fail(res, 400, 'Provide a tracking status.');
-    await Website.updateOne({ _id: req.site._id, deleted: false }, { $set: parsed.data });
+    const parsed = z.object({ enabled: z.boolean().optional(), collectIp: z.boolean().optional() })
+      .refine(settings => settings.enabled !== undefined || settings.collectIp !== undefined)
+      .safeParse(req.body);
+    if (!parsed.success) return fail(res, 400, 'Provide a tracking or IP collection setting.');
+    const { enabled, collectIp } = parsed.data;
+    const settings = {};
+    if (enabled !== undefined) settings.enabled = enabled;
+    if (collectIp !== undefined) {
+      settings.ipCollectionKey = collectIp ? { $ifNull: ['$ipCollectionKey', randomUUID()] } : '$$REMOVE';
+    }
+    const updated = await Website.updateOne({ _id: req.site._id, deleted: false }, [{ $set: settings }], { updatePipeline: true });
+    if (!updated.matchedCount) return fail(res, 404, 'Website not found.');
     io?.to(room(req.site)).emit('website:changed');
     res.json(parsed.data);
   });
@@ -286,7 +308,7 @@ export async function createPlatform(config) {
     io?.in(room(req.site)).socketsLeave(room(req.site));
     res.sendStatus(204);
   });
-  app.get('/api/websites/:trackingId/live', async (req, res) => res.json(await live(req.site)));
+  app.get('/api/websites/:trackingId/live', async (req, res) => res.json(await live(req.site, { summary: req.query.summary === 'true' })));
   app.get('/api/websites/:trackingId/analytics', async (req, res) => {
     const input = z.object({
       from: z.iso.datetime().optional(), to: z.iso.datetime().optional(),

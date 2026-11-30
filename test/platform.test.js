@@ -10,7 +10,7 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import { io as connect } from 'socket.io-client';
 import WebSocket from 'ws';
 import { createPlatform } from '../backend/server.js';
-import { Page } from '../database/models.js';
+import { Page, VisitorAddress } from '../database/models.js';
 import { reportCsv } from '../frontend/src/report.js';
 
 const publicUrl = 'http://localhost:3000';
@@ -153,12 +153,20 @@ test('cross-origin tracker feeds scoped realtime and dashboard analytics', { tim
     const firstPage = payloads[0];
     assert.equal(firstPage.url, publisher + '/docs');
     assert.equal(firstPage.referrer, 'https://search.example');
+    assert.equal((await request(site + '/live', { cookie })).json.rows[0].ipAddress, undefined);
     assert.equal((await request('/api/track', { body: firstPage, origin: 'https://wrong.example' })).response.status, 403);
     assert.equal((await request('/api/track', { body: firstPage, origin: publisher })).response.status, 204);
     await Page.updateOne({ viewId: firstPage.viewId }, { lastActivity: new Date(Date.now() - 10_000) });
     const heartbeat = once(ownerSocket, 'activity', { signal: AbortSignal.timeout(3000) });
     window.document.dispatchEvent(new window.Event('visibilitychange'));
     assert.deepEqual((await heartbeat)[0], { type: 'heartbeat', trackingId: id });
+    assert.equal((await request(site, { cookie: otherCookie, method: 'PATCH', body: { collectIp: true } })).response.status, 404);
+    assert.equal((await request(site, { cookie, method: 'PATCH', body: { collectIp: true } })).response.status, 200);
+    const editedWebsite = (await request('/api/websites', { cookie })).json[0];
+    assert.equal(editedWebsite.collectIp, true);
+    assert.equal(editedWebsite.ipCollectionKey, undefined);
+    assert.equal((await request('/api/track', { body: firstPage, origin: publisher })).response.status, 204);
+    assert.equal((await request(site + '/live', { cookie })).json.rows[0].ipAddress, undefined);
     const nextPage = once(ownerSocket, 'activity', { signal: AbortSignal.timeout(3000) });
     window.history.pushState({}, '', '/pricing');
     assert.deepEqual((await nextPage)[0], { type: 'page', trackingId: id });
@@ -166,7 +174,8 @@ test('cross-origin tracker feeds scoped realtime and dashboard analytics', { tim
 
     await waitFor(() => dashboardWindow.document.querySelector('td .page-cell')?.textContent === '/pricing',
       'Live visitor table did not update from the tracker without a reload');
-    assert.match(dashboardText(), /1 active/);
+    assert.match(dashboardText(), /1Active in the last minute/);
+    assert.equal(dashboardWindow.document.querySelector('.ip-cell')?.textContent, '127.0.0.1');
     const status = dashboardWindow.document.querySelector('[aria-label="Visitor status"]');
     status.value = 'inactive';
     status.dispatchEvent(new dashboardWindow.Event('change', { bubbles: true }));
@@ -178,24 +187,47 @@ test('cross-origin tracker feeds scoped realtime and dashboard analytics', { tim
     setValue.call(search, 'different-page');
     search.dispatchEvent(new dashboardWindow.Event('input', { bubbles: true }));
     await waitFor(() => dashboardText().includes('No visitors match these filters.'), 'Search did not filter visitors');
-    setValue.call(search, 'pricing');
+    setValue.call(search, '127.0.0.1');
     search.dispatchEvent(new dashboardWindow.Event('input', { bubbles: true }));
-    const visitor = await waitFor(() => dashboardWindow.document.querySelector('.visitor-id'), 'Search did not match the visited page');
+    const visitor = await waitFor(() => dashboardWindow.document.querySelector('.visitor-id'), 'Search did not match the visitor IP');
     visitor.click();
     const dialog = await waitFor(() => dashboardWindow.document.querySelector('dialog[open]'), 'Visitor details did not open');
     assert.ok(dialog.textContent.includes(publisher + '/pricing'));
     assert.ok(dialog.textContent.includes('Entry time'));
+    assert.ok(dialog.textContent.includes('127.0.0.1'));
+    assert.ok(dialog.textContent.includes('Session page views2'));
     dialog.querySelector('[aria-label="Close visitor details"]').click();
     [...dashboardWindow.document.querySelectorAll('nav button')]
       .find(button => button.textContent === 'Overview').click();
     await waitFor(() => [...dashboardWindow.document.querySelectorAll('.metric')]
       .some(card => card.textContent === 'Page views2'), 'Overview did not display the collected page-view total');
 
+    dashboardWindow.history.replaceState(null, '', `/?tab=live&website=${id}&visitor=${firstPage.visitorId.slice(0, 8)}`);
+    liveTab.click();
+    const linked = await waitFor(() => dashboardWindow.document.querySelector('dialog[open]'), 'Telegram link did not open the matching visitor');
+    assert.ok(linked.textContent.includes('127.0.0.1'));
+    linked.querySelector('[aria-label="Close visitor details"]').click();
+    dashboardWindow.history.replaceState(null, '', '/');
+    [...dashboardWindow.document.querySelectorAll('nav button')].find(button => button.textContent === 'Overview').click();
+
     const live = (await request(site + '/live', { cookie })).json;
     assert.equal(live.active, 1);
     assert.equal(live.rows[0].url, publisher + '/pricing');
     assert.equal(live.rows[0].city, 'Toronto');
     assert.equal(live.rows[0].browser, 'Chrome');
+    assert.equal(live.rows[0].ipAddress, '127.0.0.1');
+    assert.equal((await request(site + '/live', { cookie: otherCookie })).response.status, 404);
+    assert.deepEqual((await request(site + '/live?summary=true', { cookie })).json, { active: 1, rows: [] });
+    assert.doesNotMatch(JSON.stringify((await request(site + '/pageviews', { cookie })).json), /127\.0\.0\.1/);
+    const pricing = await Page.findOne({ viewId: payloads.at(-1).viewId }).lean();
+    const savedAddress = await VisitorAddress.findById(pricing._id).select('+address').lean();
+    assert.equal(savedAddress.address, '127.0.0.1');
+    assert.equal(+savedAddress.expiresAt - +pricing.enteredAt, 86_400_000);
+    // A previous capture generation never reappears after collection is turned back on.
+    assert.equal((await request(site, { cookie, method: 'PATCH', body: { collectIp: false } })).response.status, 200);
+    assert.equal((await request(site + '/live', { cookie })).json.rows[0].ipAddress, undefined);
+    assert.equal((await request(site, { cookie, method: 'PATCH', body: { collectIp: true } })).response.status, 200);
+    assert.equal((await request(site + '/live', { cookie })).json.rows[0].ipAddress, undefined);
     const stats = (await request(site + '/analytics?unit=hour', { cookie })).json;
     assert.equal(stats.visits, 1);
     assert.equal(stats.pageViews, 2);

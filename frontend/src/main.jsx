@@ -1,6 +1,6 @@
 import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, BarChart3, CalendarDays, ChartNoAxesCombined, ChevronDown, Code2, Copy, Download, GitCompareArrows, Globe2, LayoutDashboard, LogOut, Menu, Plus, Radio, Send, X } from 'lucide-react';
+import { Activity, BarChart3, CalendarDays, ChartNoAxesCombined, ChevronDown, Code2, Copy, Download, GitCompareArrows, Globe2, LayoutDashboard, LogOut, Menu, Plus, Radio, Send, Shield, X } from 'lucide-react';
 import { io } from 'socket.io-client';
 import Telegram from './Telegram.jsx';
 import Live from './Live.jsx';
@@ -140,6 +140,17 @@ function Websites({ sites, refresh, openAnalytics }) {
           <p className="muted">Place the script before the closing head tag. {consent && 'Call VisitorTracker.setConsent(true) from your consent manager after the script loads.'}</p>
           <div className="snippet"><code>{snippet}</code><button className="secondary" onClick={() => copy(site, snippet)}><Copy size={15}/>{copied === site.trackingId ? 'Copied' : 'Copy'}</button></div>
         </details>
+        <div className="website-privacy">
+          <span className="metric-icon blue"><Shield size={17}/></span>
+          <div><h3 id={`ip-${site.trackingId}`}>Capture visitor IP addresses</h3>
+            <p className="muted">Display new IP addresses in Live visitors for up to 24 hours.</p></div>
+          <input type="checkbox" role="switch" className="privacy-switch" aria-labelledby={`ip-${site.trackingId}`}
+            checked={Boolean(site.collectIp)} disabled={busy}
+            onChange={event => {
+              const collectIp = event.target.checked;
+              action(() => api('/websites/' + site.trackingId, { method: 'PATCH', body: { collectIp } }));
+            }}/>
+        </div>
         <div className="site-actions"><small className="muted">Last activity {textDate(site.lastSeen)}</small>
           <button className="secondary" onClick={() => openAnalytics(site.trackingId)}><BarChart3 size={16}/> Analytics</button>
           <button className="secondary" disabled={busy} onClick={() => action(() => api('/websites/' + site.trackingId, { method: 'PATCH', body: { enabled: !site.enabled } }))}>{site.enabled ? 'Disable' : 'Enable'}</button>
@@ -211,7 +222,10 @@ function Dashboard({ user, onSignOut }) {
       if (event.trackingId !== id || queued) return;
       queued = setTimeout(() => { queued = undefined; refreshRef.current?.(); }, 1000);
     });
-    socket.on('website:changed', () => refreshSites().catch(() => {}));
+    socket.on('website:changed', () => {
+      refreshSites().catch(() => {});
+      refreshRef.current?.();
+    });
     return () => { clearTimeout(queued); socket.disconnect(); setConnected(false); };
   }, [id, trafficTab, realtimeEnabled, refreshSites]);
 
@@ -227,12 +241,12 @@ function Dashboard({ user, onSignOut }) {
       running = true;
       try {
         const bounds = makeRange(range, custom);
-        const livePromise = api('/websites/' + id + '/live', { signal });
+        const livePromise = api('/websites/' + id + '/live' + (tab === 'overview' ? '?summary=true' : ''), { signal });
         const query = bounds && new URLSearchParams({ from: bounds.from.toISOString(), to: bounds.to.toISOString(), unit: bounds.unit, compare: String(compare) });
         const analyticsPromise = bounds && tab === 'overview' ? api('/websites/' + id + '/analytics?' + query, { signal }) : null;
         const [liveData, data] = await Promise.all([livePromise, analyticsPromise]);
         if (signal.aborted) return;
-        setLive({ id, data: liveData });
+        setLive({ id, tab, data: liveData });
         setSnapshot(data ? { id, range: bounds, name: range, custom, compare, data } : null);
         setTrafficError('');
       } catch (error) {
@@ -258,9 +272,11 @@ function Dashboard({ user, onSignOut }) {
     catch (error) { setSiteError(error.message); }
     finally { setLoggingOut(false); }
   }
-  const realtime = liveState && liveState.id === id ? liveState.data : null;
+  const realtime = liveState?.id === id && liveState?.tab === tab ? liveState.data : null;
   const currentSnapshot = snapshot?.id === id && snapshot?.name === range && snapshot?.custom === custom &&
     snapshot?.compare === compare ? snapshot : null;
+  const viewLink = new URLSearchParams(location.search);
+  const linkedVisitor = viewLink.get('website') === id ? viewLink.get('visitor') : null;
   const description = {
     overview: 'Track visits, page views, and how people discover your website.',
     live: 'Search and inspect recent visitor activity.',
@@ -308,7 +324,7 @@ function Dashboard({ user, onSignOut }) {
             <Suspense fallback={<section className="panel empty">Loading traffic…</section>}>
               <Overview snapshot={currentSnapshot} active={realtime?.active} validRange={Boolean(makeRange(range, custom))}/>
             </Suspense>
-          </> : <Live key={id} data={realtime}/>}
+          </> : <Live key={id} data={realtime} linkedVisitor={linkedVisitor}/>}
       </div>
     </main>
   </div>;

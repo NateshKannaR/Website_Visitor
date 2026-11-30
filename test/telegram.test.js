@@ -200,6 +200,8 @@ test('Telegram pairs one admin chat, queues real page events, and handles comman
   await tick(31 * 60_000);
   assert.equal(sent.length, 11);
   assert.equal(sent.at(-1).text.match(/Session ended/g).length, 2);
+  assert.match(sent.at(-1).text, /Session — 6 page views/);
+  assert.match(sent.at(-1).text, /Last active — .* UTC/);
   await tick(11_000);
   assert.equal(sent.length, 11);
 

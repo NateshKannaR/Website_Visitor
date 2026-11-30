@@ -12,6 +12,7 @@ const website = new Schema({
   origin: String,
   trackingId: { type: String, unique: true, required: true },
   enabled: { type: Boolean, default: true },
+  ipCollectionKey: String,
   deleted: { type: Boolean, default: false },
 }, { timestamps: true });
 website.index({ owner: 1, deleted: 1 });
@@ -51,6 +52,16 @@ page.index({ website: 1, utmSource: 1, enteredAt: -1 }, { partialFilterExpressio
 page.index({ telegramQueue: 1, enteredAt: 1 }, { partialFilterExpression: { telegramQueue: { $exists: true } } });
 page.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 export const Page = model('Page', page);
+
+const visitorAddress = new Schema({
+  _id: { type: Schema.Types.ObjectId, required: true },
+  collectionKey: { type: String, required: true },
+  address: { type: String, required: true, select: false },
+  expiresAt: { type: Date, required: true },
+});
+visitorAddress.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+export const VisitorAddress = model('VisitorAddress', visitorAddress);
+
 
 const telegram = new Schema({
   owner: { type: Schema.Types.ObjectId, required: true, unique: true },

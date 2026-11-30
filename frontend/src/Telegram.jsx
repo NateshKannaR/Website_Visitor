@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Send } from 'lucide-react';
+import { FileText, Send } from 'lucide-react';
 
 const options = {
   newVisitor: 'New visitors',
@@ -111,7 +111,9 @@ export default function Telegram({ api, onSignOut }) {
         </form>
       </section>}
       {bot && <section className="panel site-panel">
-        <h2>Notification preferences</h2>
+        <div className="site-name"><span className="metric-icon violet"><FileText size={18}/></span><div>
+          <h2>Notification preferences</h2><p className="muted">Alerts include location, device, attribution, and session activity. The visitor link opens the authenticated dashboard.</p>
+        </div></div>
         <form className="stack mt-3" key={bot.username} onSubmit={savePreferences}>
           <div className="grid gap-3 sm:grid-cols-2">{Object.entries(options).map(([id, label]) =>
             <label key={id} className="check telegram-option"><input type="checkbox" name={id} defaultChecked={bot.preferences[id]}/>{label}</label>)}

@@ -55,9 +55,15 @@ You can use a remote MongoDB deployment instead by setting `MONGODB_URI` to an a
   data-website-id="YOUR_WEBSITE_ID" data-consent="required"></script>
 ```
 
-For sites permitted to begin tracking immediately, omit `data-consent="required"`. To limit collection on sites with personal data in route paths or titles, set `data-track-path="false"` and/or `data-track-title="false"`, or omit the tracker from those routes. Use the same settings across navigation. The tracker respects Global Privacy Control and Do Not Track and discards query strings and fragments before transmission. It sends only the referrer origin and never reads forms, credentials, or precise location. The server drops obvious email addresses from titles and redacts common identifier patterns in paths. Paths and titles remain publisher-controlled and can contain sensitive text, so use the explicit controls where relevant. The application uses the request IP briefly for rate limits and optional local GeoIP without storing the IP in MongoDB. Review any proxy or infrastructure logs separately.
+For sites permitted to begin tracking immediately, omit `data-consent="required"`. To limit collection on sites with personal data in route paths or titles, set `data-track-path="false"` and/or `data-track-title="false"`, or omit the tracker from those routes. Use the same settings across navigation. The tracker respects Global Privacy Control and Do Not Track and discards query strings and fragments before transmission. It sends only the referrer origin and never reads forms, credentials, or precise location. The server drops obvious email addresses from titles and redacts common identifier patterns in paths. Paths and titles remain publisher-controlled and can contain sensitive text, so use the explicit controls where relevant. The application uses the request IP for rate limits and optional local GeoIP. Storing IP addresses requires enabling capture for that website. Review any proxy or infrastructure logs separately.
 
 Geography is optional. Provide a local MaxMind GeoLite2 City or GeoIP2 City MMDB via `GEOIP_DB`. Country, region, and city are approximate, subject to data coverage, and shown as Unknown when unavailable. Configure trusted proxy hops only when the application is directly reachable exclusively through the configured proxy chain.
+
+### View visitor IP addresses
+
+IP capture is off by default. In **Websites**, turn on **Capture visitor IP addresses** for a website where your visitor notice and consent setup cover this collection. The address observed by the server appears for new page views in the authenticated **Live visitors** table and the visitor details panel. Search by IP or select **Copy IP address** in the details panel.
+
+An address represents a network connection and may be shared or changed by a VPN, proxy, or carrier. Express supplies the observed address through the configured trusted proxy chain. Addresses expire after 24 hours independently of page analytics. Switching capture off hides current addresses and stops recording new ones. Turning it back on starts fresh collection. Captured addresses are visible only in the authenticated visitor view.
 
 ## Reading the metrics
 
@@ -71,7 +77,7 @@ Geography is optional. Provide a local MaxMind GeoLite2 City or GeoIP2 City MMDB
 
 Use the website picker and date controls in **Overview** to choose the report. Switch the trend between unique visitors and page views, or enable **Compare** to see how the four headline metrics changed from the immediately preceding period of the same duration. The comparison uses the retained data available for that website. Expand a breakdown to view up to ten categories, and switch between related reports such as sources and campaigns.
 
-**Export CSV** downloads the selected report with its date bounds, totals, trend, breakdowns, and any enabled comparison. The file contains aggregate data and omits visitor IDs. Under **Live visitors**, search by ID, page, location, device, or browser and filter by activity status. Select a visitor ID to inspect the captured page and session timestamps.
+**Export CSV** downloads the selected report with its date bounds, totals, trend, breakdowns, and any enabled comparison. The file contains aggregate data and omits visitor IDs. Under **Live visitors**, search by ID, page, location, device, or browser and filter by activity status. Select a visitor ID to inspect the captured page, source, device, session timestamps, and observed activity.
 
 ## Deploy over HTTPS
 
@@ -123,7 +129,7 @@ A successful tracking insert marks the page for delivery in MongoDB. A worker po
 
 Bot tokens are encrypted with AES-256-GCM and are never returned by the settings API. Keep the encryption key separate from MongoDB backups. Reconnect each bot after rotating the key. **Disconnect** stops delivery for that connection, and replacing credentials requires a fresh pairing.
 
-Telegram receives the first eight characters of the anonymous visitor ID, approximate city and country when available, device, browser, and referrer domain. Paths other than `/` use an opaque label unless explicitly listed under **Public page paths**. Only add exact routes that contain no personal information. Alerts omit page titles, query strings, fragments, and IP addresses. Telegram retains delivered messages under its own policies.
+Telegram receives the first eight characters of the anonymous visitor ID, approximate city, region and country when available, device, browser and OS, referrer or campaign attribution, and the measured session page views and activity duration. Session-ended alerts show both the last activity and the estimated ending time. Single-visitor alerts include a **View visitor** button that opens the visitor’s record in the dashboard after sign-in. Paths other than `/` use an opaque label unless explicitly listed under **Public page paths**. Only add exact routes that contain no personal information. Alerts omit page titles, query strings, fragments, and IP addresses. Telegram retains delivered messages under its own policies.
 
 
 ## Deploy on Vercel

@@ -8,7 +8,7 @@ import { JSDOM } from 'jsdom';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { createPlatform } from '../backend/server.js';
-import { Page } from '../database/models.js';
+import { VisitorAddress, Page } from '../database/models.js';
 import { createVercelConfig, vercelGeoLookup } from '../api/index.js';
 
 test('createVercelConfig resolves production origin and decodes Vercel geo headers', () => {
@@ -88,6 +88,7 @@ test('serverless mode handles Telegram webhooks, UTM attribution, IST formatting
     telegramTimezone: 'Asia/Kolkata',
     cronSecret,
     serverless: true,
+    trustProxy: 1,
     geoLookup: vercelGeoLookup,
     async telegramRequest(credential, method, payload) {
       assert.equal(credential, token);
@@ -149,6 +150,8 @@ test('serverless mode handles Telegram webhooks, UTM attribution, IST formatting
   });
   assert.equal(siteRes.status, 201);
   const { trackingId } = siteRes.json;
+  const sitePath = '/api/websites/' + trackingId;
+  assert.equal((await call(sitePath, { method: 'PATCH', cookie, body: { collectIp: true } })).status, 200);
 
   const tgRes = await call('/api/telegram', {
     method: 'PUT',
@@ -185,6 +188,7 @@ test('serverless mode handles Telegram webhooks, UTM attribution, IST formatting
     'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
     'x-vercel-ip-country': 'IN',
     'x-vercel-ip-city': 'Coimbatore',
+    'X-Forwarded-For': '198.51.100.9, 2001:db8::42',
   };
   const trackRes = await call('/api/track', {
     method: 'POST',
@@ -198,6 +202,7 @@ test('serverless mode handles Telegram webhooks, UTM attribution, IST formatting
       viewId: view1,
       url: portfolioOrigin + '/',
       title: 'Natesh Portfolio',
+      ipAddress: '192.0.2.1',
       utm: { source: 'linkedin', medium: 'bio', campaign: 'hire2026' },
     },
   });
@@ -208,6 +213,16 @@ test('serverless mode handles Telegram webhooks, UTM attribution, IST formatting
   assert.match(sent[1].text, /Referrer — linkedin/);
   assert.match(sent[1].text, /Campaign — bio \/ hire2026/);
   assert.match(sent[1].text, / IST$/);
+  assert.match(sent[1].text, /Session — 1 page view · 0s observed/);
+  assert.doesNotMatch(JSON.stringify(sent[1]), /2001:db8::42|192\.0\.2\.1/);
+  const visitorLink = new URL(sent[1].reply_markup.inline_keyboard[1][0].url);
+  assert.equal(visitorLink.searchParams.get('tab'), 'live');
+  assert.equal(visitorLink.searchParams.get('website'), trackingId);
+  assert.equal(visitorLink.searchParams.get('visitor'), visitorId.slice(0, 8));
+  assert.equal((await call(sitePath + '/live', { cookie })).json.rows[0].ipAddress, '2001:db8::42');
+  const firstView = await Page.findOne({ viewId: view1 }).select('_id').lean();
+  await VisitorAddress.updateOne({ _id: firstView._id }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+  assert.equal((await call(sitePath + '/live', { cookie })).json.rows[0].ipAddress, undefined);
   assert.equal(await Page.countDocuments({ telegramQueue: { $exists: true } }), 0);
 
   // Simulate 75s elapsed on first view and send heartbeat -> triggers Engaged visitor (1m+) once
@@ -223,6 +238,7 @@ test('serverless mode handles Telegram webhooks, UTM attribution, IST formatting
   })).status, 204);
   assert.equal(sent.length, 3);
   assert.match(sent[2].text, /Engaged visitor \(1m\+\)/);
+  assert.match(sent[2].text, /Started — .* IST/);
 
   // Repeated heartbeat in same session does not duplicate Engaged signal
   await Page.updateOne({ viewId: view1 }, { lastActivity: new Date(Date.now() - 15_000) });

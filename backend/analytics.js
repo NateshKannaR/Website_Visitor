@@ -1,4 +1,4 @@
-import { Page } from '../database/models.js';
+import { Page, VisitorAddress } from '../database/models.js';
 
 export const ACTIVE_MS = 60_000;
 export const SESSION_MS = 30 * 60_000;
@@ -101,7 +101,7 @@ export async function analytics(site, from, to, unit, compare = false) {
   };
 }
 
-export async function live(site) {
+export async function live(site, { summary = false } = {}) {
   const now = new Date();
   const activeSince = new Date(+now - ACTIVE_MS);
   const [result] = await Page.aggregate([
@@ -111,7 +111,7 @@ export async function live(site) {
     { $replaceWith: '$page' },
     { $facet: {
       active: [{ $match: { lastActivity: { $gte: activeSince } } }, { $count: 'count' }],
-      rows: [{ $sort: { lastActivity: -1 } }, { $limit: 100 }, {
+      ...(!summary && { rows: [{ $sort: { lastActivity: -1 } }, { $limit: 100 }, {
         $lookup: {
           from: Page.collection.name,
           let: { visitor: '$visitorId', session: '$sessionId' },
@@ -119,17 +119,32 @@ export async function live(site) {
             { $match: { website: site._id, $expr: { $and: [
               { $eq: ['$visitorId', '$$visitor'] }, { $eq: ['$sessionId', '$$session'] },
             ] } } },
-            { $sort: { enteredAt: 1 } }, { $limit: 1 }, { $project: { enteredAt: 1 } },
+            { $group: { _id: null, enteredAt: { $min: '$enteredAt' }, pageViews: { $sum: 1 } } },
           ],
           as: 'entry',
         },
       }, { $project: {
-        _id: 0, enteredAt: { $ifNull: [{ $first: '$entry.enteredAt' }, '$lastActivity'] }, visitorId: 1, sessionId: 1, country: 1, region: 1, city: 1, device: 1,
+        enteredAt: { $ifNull: [{ $first: '$entry.enteredAt' }, '$lastActivity'] },
+        pageViews: { $ifNull: [{ $first: '$entry.pageViews' }, 1] },
+        visitorId: 1, sessionId: 1, country: 1, region: 1, city: 1, device: 1,
+        source: 1, utmSource: 1, utmMedium: 1, utmCampaign: 1,
         browser: 1, os: 1, url: 1, title: 1, lastActivity: 1,
         active: { $gte: ['$lastActivity', activeSince] },
-      } }],
+      } }] }),
     } },
   ]);
-  const rows = result.rows.map(row => ({ ...row, country: countryLabel(row.country) || row.country }));
-  return { active: result.active[0]?.count ?? 0, rows };
+  const active = result.active[0]?.count ?? 0;
+  if (summary) return { active, rows: [] };
+  const collectIp = Boolean(site.ipCollectionKey);
+  const addresses = collectIp && result.rows.length ? await VisitorAddress.find({
+    _id: { $in: result.rows.map(row => row._id) },
+    collectionKey: site.ipCollectionKey,
+    expiresAt: { $gt: now },
+  }).select('+address').lean() : [];
+  const byId = new Map(addresses.map(record => [String(record._id), record.address]));
+  const rows = result.rows.map(({ _id, ...row }) => {
+    const ipAddress = byId.get(String(_id));
+    return { ...row, country: countryLabel(row.country) || row.country, ...(ipAddress && { ipAddress }) };
+  });
+  return { active, collectIp, rows };
 }

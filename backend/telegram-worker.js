@@ -121,19 +121,26 @@ function pageLabel(page, site, preferences, key) {
   return `${site.origin} · Page #${alias}`;
 }
 
-function buttons(publicUrl, site) {
+function buttons(publicUrl, site, visitor) {
   const url = new URL(publicUrl);
   if (url.protocol !== 'https:' || !url.hostname.includes('.')) return undefined;
   const dashboard = [{ text: 'Dashboard', url: url.href }];
   url.searchParams.set('tab', 'overview');
   if (site) url.searchParams.set('website', site.trackingId);
-  return { inline_keyboard: [[...dashboard, { text: 'Analytics', url: url.href }]] };
+  const inline_keyboard = [[...dashboard, { text: 'Analytics', url: url.href }]];
+  if (site) {
+    url.searchParams.set('tab', 'live');
+    const prefix = visitor?.slice(0, 8);
+    if (/^[a-f\d]{8}$/i.test(prefix || '')) url.searchParams.set('visitor', prefix);
+    inline_keyboard.push([{ text: url.searchParams.has('visitor') ? 'View visitor' : 'Live visitors', url: url.href }]);
+  }
+  return { inline_keyboard };
 }
 
 function sourceDisplay(page) {
   if (page.utmSource) return page.utmSource;
   if (page.source === 'Direct') return 'Direct';
-  return getDomain(page.source || '', { allowPrivateDomains: true }) || page.source || 'Direct';
+  return page.source ? getDomain(page.source, { allowPrivateDomains: true }) || 'Unknown' : 'Direct';
 }
 
 async function digestSummary(sites, preferences, key, from, to, timezone, heading) {
@@ -253,21 +260,31 @@ async function commandText(command, arg, bot, now, key, defaultTimezone) {
     : `Visitors today (${tag}) — ${count(result?.visitors || 0)} unique\nPage views — ${count(result?.views || 0)}`;
 }
 
-function formatEvent({ page, site, types, returning, visitCount = 1, timestamp }, preferences, key, timezone) {
-  const location = [page.city, countryLabel(page.country)].filter(Boolean).map(value => display(value, 60)).join(', ') || 'Unknown';
-  const source = sourceDisplay(page);
+async function formatEvent({ page, site, types, returning, visitCount = 1, timestamp, heading }, preferences, key, timezone) {
+  const location = [...new Set([page.city, page.region, countryLabel(page.country)].filter(Boolean))]
+    .map(value => display(value, 45)).join(', ') || 'Unknown';
   const os = page.os && page.os !== 'Unknown' ? ` (${display(page.os, 30)})` : '';
-  const frequent = returning && visitCount >= 3 ? ` · Frequent (${count(visitCount)} visits)` : '';
+  const visits = returning && visitCount > 1 ? ` · ${visitCount >= 3 ? 'Frequent (' : ''}${count(visitCount)} visits${visitCount >= 3 ? ')' : ''}` : '';
   const campaign = [page.utmMedium, page.utmCampaign].filter(Boolean).map(value => display(value, 40)).join(' / ');
+  const [session] = await Page.aggregate([
+    { $match: { ...pageIdentity(page), enteredAt: { $lte: timestamp } } },
+    { $group: { _id: null, entry: { $min: '$enteredAt' }, last: { $max: '$lastActivity' }, views: { $sum: 1 } } },
+  ]).option({ maxTimeMS: 3000 }).catch(() => []);
   const lines = [
-    types.map(type => notices[type]).join(' · '),
-    `${display(site.name, 80)} · Visitor ${display(page.visitorId, 8)} (${returning ? 'returning' : 'new'})${frequent}`,
-    `${location} · ${display(page.device, 30)} · ${display(page.browser, 40)}${os}`,
-    `Page — ${display(pageLabel(page, site, preferences, key), 250)}`,
-    `Referrer — ${display(source, 120)}`,
+    heading || types.map(type => notices[type]).join(' · '),
+    `${display(site.name, 70)} · Visitor ${display(page.visitorId, 8)}${returning === undefined ? '' : ` (${returning ? 'returning' : 'new'})`}${visits}`,
+    `${location} · ${display(page.device, 24)} · ${display(page.browser, 32)}${os}`,
+    `Page — ${display(pageLabel(page, site, preferences, key), 185)}`,
+    `Referrer — ${display(sourceDisplay(page), 80)}`,
   ];
   if (campaign) lines.push(`Campaign — ${campaign}`);
-  lines.push(formatTime(timestamp, timezone));
+  if (session?.entry && session.last) {
+    const observed = Math.max(0, Math.min(+session.last, +timestamp) - +session.entry);
+    lines.push(`Session — ${count(session.views)} page ${session.views === 1 ? 'view' : 'views'} · ${durationLabel(observed / 1000)} observed`);
+    if (+session.entry !== +timestamp) lines.push(`Started — ${formatTime(session.entry, timezone)}`);
+    if (types.includes('sessionEnded')) lines.push(`Last active — ${formatTime(session.last, timezone)}`);
+  }
+  lines.push(`${types.includes('sessionEnded') ? 'Ended' : 'Event'} — ${formatTime(timestamp, timezone)}`);
   return lines.join('\n');
 }
 
@@ -309,7 +326,7 @@ async function pendingNotices(bot, now) {
 
   const recent = { telegramQueue: connection, enteredAt: { $gte: add(now, -day), $lte: now } };
   const pages = await Page.find(recent).sort(oldest).limit(batchSize)
-    .select('website visitorId sessionId url source utmSource utmMedium utmCampaign browser os device city country enteredAt lastActivity').lean();
+    .select('website visitorId sessionId url source utmSource utmMedium utmCampaign browser os device city region country enteredAt lastActivity').lean();
   const events = [];
   const sessionsToTrack = new Map();
   if (!muted) {
@@ -353,7 +370,7 @@ async function pendingNotices(bot, now) {
   for (const session of sessions) {
     const site = preferences.sessionEnded && await getSite(session.website);
     const page = site && await Page.findOne(pageIdentity(session)).sort({ lastActivity: -1, enteredAt: -1 })
-      .select('website visitorId sessionId url source utmSource utmMedium utmCampaign browser os device city country lastActivity').lean();
+      .select('website visitorId sessionId url source utmSource utmMedium utmCampaign browser os device city region country lastActivity').lean();
     if (!page || +now - +session.dueAt > day) {
       completed.push(session._id);
       continue;
@@ -384,8 +401,8 @@ async function pendingNotices(bot, now) {
   };
 }
 
-function formatBatch(events, preferences, key, timezone) {
-  const details = events.slice(0, individualLimit).map(event => formatEvent(event, preferences, key, timezone));
+async function formatBatch(events, preferences, key, timezone) {
+  const details = await Promise.all(events.slice(0, individualLimit).map(event => formatEvent(event, preferences, key, timezone)));
   if (events.length > individualLimit) {
     const totals = {};
     for (const event of events) for (const type of event.types) totals[type] = (totals[type] || 0) + 1;
@@ -404,14 +421,15 @@ export function createTelegramWorker({ key, request, publicUrl, clock = () => ne
   function createSession(bot, filter, token) {
     const changes = {};
     const set = (field, value) => { bot[field] = value; changes[field] = value; };
-    async function send(text, site) {
+    async function send(text, site, visitor) {
       // The lease (when used) and connection revision fence workers superseded by a reconnect.
       if (!await TelegramBot.exists({ ...filter, chatId: bot.chatId, verifiedAt: { $exists: true } })) return false;
       set('lastSentAt', clock());
       await request(token, 'sendMessage', {
         chat_id: bot.chatId, text,
+        entities: [{ type: 'bold', offset: 0, length: text.split('\n', 1)[0].length }],
         link_preview_options: { is_disabled: true },
-        reply_markup: buttons(publicUrl, site),
+        reply_markup: buttons(publicUrl, site, visitor),
       });
       return true;
     }
@@ -481,7 +499,10 @@ export function createTelegramWorker({ key, request, publicUrl, clock = () => ne
       const firstSite = batch.events[0].site;
       const site = batch.events.every(event => event.site._id.equals(firstSite._id)) ? firstSite : undefined;
       const tz = safeTimezone(bot.preferences?.timezone, defaultTimezone);
-      if (!await send(formatBatch(batch.events, bot.preferences, key, tz), site)) return { aborted: true };
+      const firstVisitor = batch.events[0].page.visitorId;
+      const visitor = site && batch.events.every(event => event.page.visitorId === firstVisitor) ? firstVisitor : undefined;
+      const text = await formatBatch(batch.events, bot.preferences, key, tz);
+      if (!await send(text, site, visitor)) return { aborted: true };
     }
     await batch.acknowledge();
     set('noticeAt', add(clock(), batch.events.length ? deliveryInterval : pollInterval));
@@ -573,7 +594,7 @@ export function createTelegramWorker({ key, request, publicUrl, clock = () => ne
     }
   }
 
-  async function notifyEngaged({ owner, site, page, elapsedSeconds }) {
+  async function notifyEngaged({ owner, site, page }) {
     const now = clock();
     const bot = await TelegramBot.findOne({
       owner,
@@ -590,20 +611,13 @@ export function createTelegramWorker({ key, request, publicUrl, clock = () => ne
       return false;
     }
     const tz = safeTimezone(bot.preferences?.timezone, defaultTimezone);
-    const location = [page.city, countryLabel(page.country)].filter(Boolean).map(value => display(value, 60)).join(', ') || 'Unknown';
-    const os = page.os && page.os !== 'Unknown' ? ` (${display(page.os, 30)})` : '';
-    const text = [
-      'Engaged visitor (1m+)',
-      `${display(site.name, 80)} · Visitor ${display(page.visitorId, 8)}`,
-      `${location} · ${display(page.device, 30)} · ${display(page.browser, 40)}${os}`,
-      `Active — ${durationLabel(elapsedSeconds)} · Page — ${display(pageLabel(page, site, bot.preferences, key), 180)}`,
-      `Referrer — ${display(sourceDisplay(page), 100)}`,
-      formatTime(now, tz),
-    ].join('\n');
+    const text = await formatEvent({
+      page, site, types: [], timestamp: now, heading: 'Engaged visitor (1m+)',
+    }, bot.preferences, key, tz);
     const elapsed = +clock() - +(bot.lastSentAt || 0);
     if (elapsed < minSendGap) await delay(minSendGap - elapsed);
     const { send } = createSession(bot, { _id: bot._id, connection: bot.connection }, token);
-    const sent = await send(text, site);
+    const sent = await send(text, site, page.visitorId);
     if (sent) await TelegramBot.updateOne({ _id: bot._id, connection: bot.connection }, { $set: { lastSentAt: clock() } });
     return sent;
   }
