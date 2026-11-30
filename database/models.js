@@ -34,6 +34,7 @@ const page = new Schema({
   city: String,
   enteredAt: Date,
   lastActivity: Date,
+  telegramQueue: String,
   expiresAt: Date,
 });
 page.index({ website: 1, viewId: 1 }, { unique: true });
@@ -41,5 +42,51 @@ page.index({ website: 1, enteredAt: -1 });
 page.index({ website: 1, lastActivity: -1 });
 page.index({ website: 1, visitorId: 1, enteredAt: 1 });
 page.index({ website: 1, visitorId: 1, sessionId: 1, enteredAt: 1 });
+page.index({ website: 1, visitorId: 1, sessionId: 1, lastActivity: -1 });
+page.index({ telegramQueue: 1, enteredAt: 1 }, { partialFilterExpression: { telegramQueue: { $exists: true } } });
 page.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 export const Page = model('Page', page);
+
+const telegram = new Schema({
+  owner: { type: Schema.Types.ObjectId, required: true, unique: true },
+  botId: { type: String, required: true, unique: true },
+  username: { type: String, required: true },
+  encryptedToken: { type: String, required: true, select: false },
+  connection: { type: String, required: true },
+  chatId: String,
+  verifiedAt: Date,
+  pairingHash: { type: String, select: false },
+  pairingExpiresAt: Date,
+  preferences: {
+    newVisitor: Boolean,
+    pageView: Boolean,
+    returningVisitor: Boolean,
+    sessionEnded: Boolean,
+    publicPaths: [String],
+  },
+  nextUpdate: { type: Number, default: 0 },
+  runAt: Date,
+  pollAt: Date,
+  noticeAt: Date,
+  lastSentAt: Date,
+  pollError: String,
+  noticeError: String,
+  pollFailures: { type: Number, default: 0 },
+  noticeFailures: { type: Number, default: 0 },
+  lease: String,
+});
+telegram.index({ runAt: 1 });
+export const TelegramBot = model('TelegramBot', telegram);
+
+const telegramSession = new Schema({
+  connection: String,
+  website: Schema.Types.ObjectId,
+  visitorId: String,
+  sessionId: String,
+  dueAt: Date,
+  expiresAt: Date,
+});
+telegramSession.index({ connection: 1, website: 1, visitorId: 1, sessionId: 1 }, { unique: true });
+telegramSession.index({ connection: 1, dueAt: 1 });
+telegramSession.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+export const TelegramSession = model('TelegramSession', telegramSession);

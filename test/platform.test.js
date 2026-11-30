@@ -199,6 +199,9 @@ test('cross-origin tracker feeds scoped realtime and dashboard analytics', { tim
     assert.equal((await request(site + '/analytics', { cookie })).response.status, 404);
     assert.equal((await request('/api/websites', { cookie })).json.length, 0);
 
+    [...dashboardWindow.document.querySelectorAll('nav button')]
+      .find(button => button.textContent === 'Telegram').click();
+    await waitFor(() => dashboardText().includes('Telegram is disabled'), 'Telegram settings did not render server availability');
   } finally {
     const signOut = dashboardWindow.document.querySelector('[aria-label="Sign out"]');
     if (signOut) {

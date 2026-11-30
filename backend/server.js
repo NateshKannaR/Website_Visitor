@@ -11,8 +11,11 @@ import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { Server } from 'socket.io';
 import { UAParser } from 'ua-parser-js';
-import { Admin, Website, Page } from '../database/models.js';
+import { Admin, Website, Page, TelegramBot, TelegramSession } from '../database/models.js';
 import { analytics, live, SESSION_MS } from './analytics.js';
+import { parseEncryptionKey, telegramRequest } from './telegram-api.js';
+import { mountTelegram, notificationConnection } from './telegram-routes.js';
+import { createTelegramWorker } from './telegram-worker.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const cookie = 'observatory_session';
@@ -46,6 +49,10 @@ export async function createPlatform(config) {
   if (!mongoUri || !secret || Buffer.byteLength(secret) < 32 || !httpUrl(publicUrl) ||
       new URL(publicUrl).origin !== publicUrl || !Number.isInteger(retentionDays) || retentionDays < 1 ||
       !Number.isInteger(trustProxy) || trustProxy < 0) throw new Error('Invalid platform configuration');
+  const telegram = {
+    key: config.telegramKey ? parseEncryptionKey(config.telegramKey) : null,
+    request: config.telegramRequest || telegramRequest,
+  };
   await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 8000 });
   await Promise.all([Admin.init(), Website.init(), Page.init()]);
 
@@ -53,6 +60,13 @@ export async function createPlatform(config) {
   if (trustProxy) app.set('trust proxy', trustProxy);
   app.disable('x-powered-by');
   const server = createServer(app);
+  let telegramWorker;
+  if (telegram.key) {
+    await Promise.all([TelegramBot.init(), TelegramSession.init()]);
+    telegramWorker = createTelegramWorker({ ...telegram, publicUrl, clock: config.telegramClock });
+    if (config.startTelegramWorker !== false) server.once('listening', () => telegramWorker.start());
+    server.once('close', () => { void telegramWorker.stop(); });
+  }
   const io = new Server(server, { serveClient: false, allowRequest: (req, callback) =>
     callback(null, !req.headers.origin || req.headers.origin === publicUrl),
   });
@@ -127,6 +141,10 @@ export async function createPlatform(config) {
       country: geo.country, region: geo.region, city: geo.city,
       enteredAt: now, lastActivity: now, expiresAt: new Date(+now + retentionDays * 86_400_000),
     };
+    if (telegram.key) {
+      const connection = await notificationConnection(site.owner);
+      if (connection) record.telegramQueue = connection;
+    }
     let inserted;
     try {
       inserted = await Page.updateOne(filter, { $setOnInsert: record }, { upsert: true });
@@ -174,6 +192,8 @@ export async function createPlatform(config) {
     const user = await Admin.findById(req.owner).lean();
     return user ? res.json({ email: user.email }) : fail(res, 401, 'Sign in to continue.');
   });
+
+  mountTelegram(app, owner, telegram);
 
   app.use('/api/websites', owner);
   app.get('/api/websites', async (req, res) => {
@@ -268,7 +288,7 @@ export async function createPlatform(config) {
     console.error('Request failed', error.name, error.code || '');
     return fail(res, 500, 'An internal error occurred.');
   });
-  return { server, io };
+  return { server, io, telegramWorker };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -282,15 +302,16 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         return { country: result?.country?.names.en, region: result?.subdivisions?.[0]?.names.en, city: result?.city?.names.en };
       };
     }
-    const { server, io } = await createPlatform({
+    const { server, io, telegramWorker } = await createPlatform({
       mongoUri: process.env.MONGODB_URI, secret: process.env.JWT_SECRET,
       publicUrl: process.env.PUBLIC_URL, registrationKey: process.env.REGISTRATION_KEY,
       retentionDays: Number(process.env.RETENTION_DAYS || 90),
       trustProxy: Number(process.env.TRUST_PROXY_HOPS || 0), geoLookup,
+      telegramKey: process.env.TELEGRAM_ENCRYPTION_KEY,
     });
     server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1', () => console.log('Observatory is listening.'));
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
-      io.close(async () => { await mongoose.disconnect(); process.exit(0); });
+      io.close(async () => { await telegramWorker?.stop(); await mongoose.disconnect(); process.exit(0); });
     });
   } catch (error) {
     console.error('Startup failed:', error.message);

@@ -90,13 +90,43 @@ Keep the MongoDB data volume backed up and monitor database and application capa
 
 The supplied configuration uses one app instance. Multi-instance deployment requires a shared Socket.IO adapter and rate-limit store, and sticky routing when Socket.IO long-polling is enabled. Browser origin checks and deduplication reduce accidental and casual abuse. An automated client can forge an Origin header, so public tracking credentials should be treated as public and high-abuse deployments should add edge traffic controls.
 
+## Telegram notifications
+
+Observatory supports one dedicated Telegram bot and one verified private Telegram chat per admin. The bot can report on all websites owned by that admin.
+
+1. Generate a separate encryption key with `openssl rand -hex 32`. Set `TELEGRAM_ENCRYPTION_KEY` in `.env` for a local or standalone installation, or in `configuration/.env.production` for Docker Compose. Keep the key with your server secrets. Restart the local app or rebuild and recreate the Compose app after updating the deployment.
+2. Create a bot with [BotFather](https://t.me/BotFather). Use a dedicated bot without an existing webhook or Telegram polling process. If its token has been shared, revoke it in BotFather and use the replacement.
+3. Sign in to the dashboard and open **Telegram**. Enter the bot token and save it. If you know your numeric private chat ID, enter it to restrict pairing to that account. Leaving the field blank binds the private account that completes pairing.
+4. Select **Open Telegram** and press **Start** in the private chat. The one-time link expires after 15 minutes. Treat it as a credential and use **Generate pairing link** if it expires. The dashboard shows **Connected** after Telegram confirms the chat.
+5. Enable the notification types you want. New and returning visitor alerts are on by default. Page views and session-ended alerts are opt-in. Visit an instrumented site from a consented tab to verify receipt. Send `/help` from the paired chat to verify command access.
+
+The worker runs in the Express process and makes outbound HTTPS requests to `api.telegram.org`. Telegram connects through polling, so this feature needs no public webhook. Configure an HTTPS `PUBLIC_URL` with a hostname for clickable **Dashboard** and **Analytics** buttons. Dashboard authentication still applies when opening either link.
+
+| Bot command | Response |
+| --- | --- |
+| `/start` | Show connection status in the verified private chat |
+| `/stats` | Unique visitors and page views today across your websites |
+| `/live` | Active visitors with activity in the last minute |
+| `/websites` | Your connected websites and their tracking status |
+| `/top` | The five most viewed pages today |
+| `/help` | Command list |
+
+Daily totals and notification timestamps use UTC. New or returning status is based on the retained tracking history for each website. The first page in a tab session triggers the corresponding arrival alert. With page views also enabled, the two event types share one alert. Session-ended alerts are inferred after 30 minutes without a page view or heartbeat, the same inactivity window the tracker uses for session rollover.
+
+A successful tracking insert marks the page for delivery in MongoDB. A worker polls the queue, sends at most one alert or summary every 10 seconds per chat, and acknowledges jobs after Telegram accepts them. High-volume batches report counts and show up to three examples. Transient failures back off and Telegram rate limits honor `retry_after`. Page events older than 24 hours are skipped. Telegram can deliver a duplicate after an ambiguous network failure or a crash between sending and acknowledging the job. The dashboard shows delivery and polling errors.
+
+Bot tokens are encrypted with AES-256-GCM and are never returned by the settings API. Keep the encryption key separate from MongoDB backups. Reconnect each bot after rotating the key. **Disconnect** stops delivery for that connection, and replacing credentials requires a fresh pairing.
+
+Telegram receives the first eight characters of the anonymous visitor ID, approximate city and country when available, device, browser, and referrer domain. Paths other than `/` use an opaque label unless explicitly listed under **Public page paths**. Only add exact routes that contain no personal information. Alerts omit page titles, query strings, fragments, and IP addresses. Telegram retains delivered messages under its own policies.
+
+
 ## Tests
 
 ```sh
 npm test
 ```
 
-The command builds the dashboard, starts a disposable real MongoDB process, creates two admin accounts, loads the served tracker in a DOM runtime at a different origin, and verifies consent, page views, heartbeats, duplicate suppression, wrong-origin rejection, live room isolation, analytics, activity expiration, and website controls. It also runs the production dashboard bundle and checks that a tracker event updates the live visitor table without reloading. The first run downloads a MongoDB binary. To use your own test-only MongoDB instance, set `TEST_MONGODB_URI` to a fresh database dedicated to tests.
+The command builds the dashboard, starts a disposable real MongoDB process, creates two admin accounts, loads the served tracker in a DOM runtime at a different origin, and verifies consent, page views, heartbeats, duplicate suppression, wrong-origin rejection, live room isolation, analytics, activity expiration, and website controls. It also runs the production dashboard bundle and checks that a tracker event updates the live visitor table without reloading. The Telegram test uses real tracking requests and MongoDB with a test double for the Telegram HTTP transport to check pairing, alerts, preferences, commands, batching, and retries. The first run downloads a MongoDB binary. To use your own test-only MongoDB instance, set `TEST_MONGODB_URI` to a fresh database dedicated to tests.
 
 ## REST endpoints
 
@@ -107,3 +137,5 @@ The command builds the dashboard, starts a disposable real MongoDB process, crea
 | Ingestion | `POST /api/track` with page or heartbeat event |
 | Reports | `GET /api/websites/:trackingId/{analytics,live,pageviews}` |
 | Live events | Socket.IO `website:subscribe` and `activity`, plus REST live snapshots |
+
+Telegram settings use `GET/PUT/DELETE /api/telegram`, `POST /api/telegram/pairing`, and `PATCH /api/telegram/preferences`. All require an authenticated admin.

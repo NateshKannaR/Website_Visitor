@@ -1,13 +1,14 @@
 import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, BarChart3, ChartNoAxesCombined, CircleHelp, Code2, Copy, Globe2, LayoutDashboard, LogOut, Plus, Radio, X } from 'lucide-react';
+import { Activity, BarChart3, ChartNoAxesCombined, CircleHelp, Code2, Copy, Globe2, LayoutDashboard, LogOut, Plus, Radio, Send, X } from 'lucide-react';
 import { io } from 'socket.io-client';
+import Telegram from './Telegram.jsx';
 import './style.css';
 
 const Overview = lazy(() => import('./Overview.jsx'));
 const number = new Intl.NumberFormat();
 const ranges = { '24 hours': [1, 'hour'], '7 days': [7, 'day'], '30 days': [30, 'day'], '90 days': [90, 'week'], '12 months': [365, 'month'] };
-const navigation = [[LayoutDashboard, 'Overview', 'overview'], [Radio, 'Live visitors', 'live'], [Globe2, 'Websites', 'websites']];
+const navigation = [[LayoutDashboard, 'Overview', 'overview'], [Radio, 'Live visitors', 'live'], [Globe2, 'Websites', 'websites'], [Send, 'Telegram', 'telegram']];
 const textDate = value => value ? new Date(value).toLocaleString() : '—';
 const liveDefaults = { active: 0, rows: [] };
 
@@ -160,9 +161,12 @@ function Websites({ sites, refresh, openAnalytics }) {
 }
 
 function Dashboard({ user, onSignOut }) {
-  const [tab, setTab] = useState('overview');
+  const [tab, setTab] = useState(() => {
+    const target = new URLSearchParams(location.search).get('tab');
+    return navigation.some(item => item[2] === target) ? target : 'overview';
+  });
   const [sites, setSites] = useState(null);
-  const [selected, setSelected] = useState('');
+  const [selected, setSelected] = useState(() => new URLSearchParams(location.search).get('website') || '');
   const [range, setRange] = useState('7 days');
   const [custom, setCustom] = useState({ from: '', to: '', unit: 'day' });
   const [snapshot, setSnapshot] = useState(null);
@@ -174,6 +178,7 @@ function Dashboard({ user, onSignOut }) {
   const [menu, setMenu] = useState(false);
   const site = sites?.find(item => item.trackingId === selected) || sites?.[0];
   const id = site?.trackingId;
+  const trafficTab = tab === 'overview' || tab === 'live';
   const refreshRef = useRef(null);
   const refreshSites = useCallback(async () => {
     try { setSites(await api('/websites')); setSiteError(''); }
@@ -189,7 +194,7 @@ function Dashboard({ user, onSignOut }) {
   }, [tab, refreshSites]);
 
   useEffect(() => {
-    if (!id) return;
+    if (!id || !trafficTab) return;
     const socket = io({ transports: ['websocket', 'polling'] });
     let queued;
     socket.on('connect', () => socket.timeout(5000).emit('website:subscribe', id, (error, status) => {
@@ -204,10 +209,10 @@ function Dashboard({ user, onSignOut }) {
     });
     socket.on('website:changed', () => refreshSites().catch(() => {}));
     return () => { clearTimeout(queued); socket.disconnect(); setConnected(false); };
-  }, [id, refreshSites]);
+  }, [id, trafficTab, refreshSites]);
 
   useEffect(() => {
-    if (!id) return;
+    if (!id || !trafficTab) return;
     let running = false;
     let pending = false;
     const controller = new AbortController();
@@ -240,7 +245,7 @@ function Dashboard({ user, onSignOut }) {
     refresh();
     const timer = setInterval(refresh, 15_000);
     return () => { controller.abort(); clearInterval(timer); refreshRef.current = null; };
-  }, [id, range, custom, tab, onSignOut, refreshSites]);
+  }, [id, range, custom, tab, trafficTab, onSignOut, refreshSites]);
 
   function navigate(key) { setTab(key); setMenu(false); }
   async function logOut() {
@@ -260,19 +265,20 @@ function Dashboard({ user, onSignOut }) {
     <main className="main">
       <header className="topbar"><button className="mobile-menu secondary" aria-expanded={menu} onClick={() => setMenu(!menu)}>{menu ? <X size={18}/> : <LayoutDashboard size={18}/>} Menu</button>
         <div className="breadcrumb"><ChartNoAxesCombined size={17}/> Analytics <span>/</span> {navigation.find(item => item[2] === tab)[1]}</div>
-        {id && <span className={connected ? 'pill online' : 'pill'}><span className="status-dot"/>{connected ? 'Live connection' : 'Reconnecting'}</span>}
+        {id && trafficTab && <span className={connected ? 'pill online' : 'pill'}><span className="status-dot"/>{connected ? 'Live connection' : 'Reconnecting'}</span>}
       </header>
       <div className="content">
-        <div className="page-heading"><div><h1>{tab === 'overview' ? 'Traffic overview' : tab === 'live' ? 'Live visitors' : 'Websites'}</h1>
-          <p className="muted">{tab === 'overview' ? 'Website performance and audience activity.' : tab === 'live' ? 'See who is browsing as visits happen.' : 'Manage tracking and installation for your websites.'}</p></div>
-          {tab !== 'websites' && sites?.length > 0 && <div className="filters">
+        <div className="page-heading"><div><h1>{tab === 'overview' ? 'Traffic overview' : navigation.find(item => item[2] === tab)[1]}</h1>
+          <p className="muted">{tab === 'overview' ? 'Website performance and audience activity.' : tab === 'live' ? 'See who is browsing as visits happen.' : tab === 'telegram' ? 'Manage visitor alerts and your private Telegram chat.' : 'Manage tracking and installation for your websites.'}</p></div>
+          {trafficTab && sites?.length > 0 && <div className="filters">
             <select aria-label="Website" value={id} onChange={event => setSelected(event.target.value)}>{sites.map(item => <option value={item.trackingId} key={item.trackingId}>{item.name}</option>)}</select>
             {tab === 'overview' && <DateControls {...{ range, setRange, custom, setCustom }}/>}
           </div>}
         </div>
         {siteError && <p role="alert" className="error">{siteError}</p>}
-        {trafficError && tab !== 'websites' && <p role="alert" className="error">{trafficError}</p>}
+        {trafficError && trafficTab && <p role="alert" className="error">{trafficError}</p>}
         {tab === 'websites' ? <Websites sites={sites || []} refresh={refreshSites} openAnalytics={website => { setSelected(website); navigate('overview'); }}/>
+          : tab === 'telegram' ? <Telegram api={api} onSignOut={onSignOut}/>
           : !sites ? <section className="panel empty">{siteError ? <button className="secondary" onClick={() => refreshSites().catch(() => {})}>Retry loading websites</button> : 'Loading websites…'}</section>
           : !id ? <section className="panel welcome"><CircleHelp size={27}/><h2>Connect your first website</h2><p className="muted">Add a website to get its tracking script and start collecting traffic.</p><button className="primary" onClick={() => navigate('websites')}><Plus size={18}/> Add website</button></section>
           : tab === 'overview' ? <Suspense fallback={<section className="panel empty">Loading traffic…</section>}>

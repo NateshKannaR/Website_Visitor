@@ -26,6 +26,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
       REGISTRATION_KEY: ${REGISTRATION_KEY:-}
       RETENTION_DAYS: ${RETENTION_DAYS:-90}
+      TELEGRAM_ENCRYPTION_KEY: ${TELEGRAM_ENCRYPTION_KEY:-}
     depends_on:
       mongo:
         condition: service_healthy
