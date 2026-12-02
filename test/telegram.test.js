@@ -150,7 +150,7 @@ test('Telegram pairs one admin chat, queues real page events, and handles comman
   assert.equal(first.chat_id, String(chatId));
   assert.match(first.text, /New visitor · Page view/);
   assert.ok(first.text.includes(`Publisher · Visitor ${visitorId.slice(0, 8)} (new)`));
-  assert.match(first.text, /Toronto, Canada · Desktop · Chrome/);
+  assert.match(first.text, /Toronto, Canada · Desktop/);
   assert.ok(first.text.includes(origin + '/pricing'));
   assert.match(first.text, /Referrer — example\.com/);
   assert.match(first.text, / UTC$/);

@@ -6,6 +6,7 @@ const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeS
 const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 const place = row => [...new Set([row.city, row.region, row.country].filter(Boolean))].join(', ') || 'Unknown';
 const path = row => { try { return new URL(row.url).pathname; } catch { return row.url || '—'; } };
+const dimensions = size => size?.width && size?.height ? `${size.width} × ${size.height} CSS px` : 'Unknown';
 const shortId = row => row.visitorId.slice(0, 8);
 
 function Status({ active }) {
@@ -20,8 +21,10 @@ function VisitorDetails({ row, collectIp, close }) {
   const seconds = Math.max(0, Math.floor((new Date(row.lastActivity) - new Date(row.enteredAt)) / 1000));
   const elapsed = `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
   const campaign = [row.utmSource, row.utmMedium, row.utmCampaign].filter(Boolean).join(' / ');
+  const info = row.intelligence || {};
   const activity = [
     ['Current page', row.url], ['Page title', row.title], ['Traffic source', row.source],
+    ...(row.sourceType ? [['Source type', row.sourceType]] : []),
     ...(campaign ? [['Campaign', campaign]] : []),
     ['Entry time', fullDate.format(new Date(row.enteredAt))], ['Last activity', fullDate.format(new Date(row.lastActivity))],
   ];
@@ -53,7 +56,10 @@ function VisitorDetails({ row, collectIp, close }) {
       </section>}
       <section className="visitor-detail-group"><h3><Monitor size={16}/> Visitor & device</h3>
         <dl>{[['Visitor ID', row.visitorId], ['Location', place(row)], ['Device', row.device],
-          ['Operating system', row.os], ['Browser', row.browser]].map(([label, value]) =>
+          ['Manufacturer', info.manufacturer || 'Unknown'], ['Model identifier', info.model || 'Unknown'],
+          ['Commercial name', info.commercialName || 'Unknown'], ['Operating system', row.os],
+          ['OS version', info.osVersion || 'Unknown'], ['Browser', row.browser], ['Browser version', info.browserVersion || 'Unknown'],
+          ['Screen', dimensions(info.screen)], ['Viewport', dimensions(info.viewport)]].map(([label, value]) =>
           <div key={label}><dt>{label}</dt><dd>{value || '—'}</dd></div>)}</dl>
       </section>
       <section className="visitor-detail-group"><h3><Globe2 size={16}/> Visit activity</h3>
@@ -81,7 +87,7 @@ export default function Live({ data, linkedVisitor }) {
   const query = search.trim().toLowerCase();
   const visible = rows.filter(row =>
     (status === 'all' || row.active === (status === 'active')) &&
-    (!query || [row.visitorId, row.ipAddress, place(row), row.url, row.title, row.browser, row.os, row.device]
+    (!query || [row.visitorId, row.ipAddress, place(row), row.url, row.title, row.browser, row.os, row.device, row.intelligence?.manufacturer, row.intelligence?.model, row.intelligence?.commercialName]
       .some(value => value?.toLowerCase().includes(query))),
   );
   const selected = rows.find(row => row.visitorId === visitor);

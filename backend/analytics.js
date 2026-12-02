@@ -127,7 +127,7 @@ export async function live(site, { summary = false } = {}) {
         enteredAt: { $ifNull: [{ $first: '$entry.enteredAt' }, '$lastActivity'] },
         pageViews: { $ifNull: [{ $first: '$entry.pageViews' }, 1] },
         visitorId: 1, sessionId: 1, country: 1, region: 1, city: 1, device: 1,
-        source: 1, utmSource: 1, utmMedium: 1, utmCampaign: 1,
+        source: 1, sourceType: 1, intelligence: 1, utmSource: 1, utmMedium: 1, utmCampaign: 1,
         browser: 1, os: 1, url: 1, title: 1, lastActivity: 1,
         active: { $gte: ['$lastActivity', activeSince] },
       } }] }),

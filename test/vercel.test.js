@@ -66,6 +66,42 @@ test('tracker.js extracts allowlisted UTM parameters while keeping arbitrary que
   assert.equal(JSON.stringify(payloads[0]).includes('dropme'), false);
 });
 
+test('tracker defers hints until consent and falls back after a rejected hint request', async t => {
+  const code = await readFile(new URL('../tracker/tracker.js', import.meta.url), 'utf8');
+  const dom = new JSDOM('<!doctype html>', {
+    url: 'https://publisher.example.test/', runScripts: 'outside-only', pretendToBeVisual: true,
+  });
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  const script = window.document.createElement('script');
+  script.src = 'https://observatory.example.test/tracker.js';
+  script.dataset.websiteId = randomUUID();
+  script.dataset.consent = 'required';
+  Object.defineProperty(window.document, 'currentScript', { value: script });
+  let calls = 0;
+  Object.defineProperty(window.navigator, 'userAgentData', {
+    value: {
+      mobile: true, platform: 'Android', brands: [{ brand: 'Google Chrome', version: '156' }],
+      async getHighEntropyValues(keys) {
+        calls++;
+        assert.deepEqual(Array.from(keys), ['model', 'platformVersion', 'fullVersionList']);
+        throw new Error('Hints unavailable');
+      },
+    },
+  });
+  const payload = new Promise(resolve => {
+    window.fetch = async (_url, options) => { resolve(JSON.parse(options.body)); };
+  });
+  window.eval(code);
+  assert.equal(calls, 0);
+  window.VisitorTracker.setConsent(true);
+  const event = await payload;
+  assert.equal(calls, 1);
+  assert.equal(event.deviceInfo.platform, 'Android');
+  assert.equal(event.deviceInfo.model, undefined);
+  assert.equal(event.deviceInfo.viewport.width, window.innerWidth);
+});
+
 test('serverless mode handles Telegram webhooks, UTM attribution, IST formatting, /mute, engaged alerts, and daily digest', { timeout: 120_000 }, async t => {
   const mongo = process.env.TEST_MONGODB_URI ? null : await MongoMemoryServer.create();
   const mongoUri = mongo?.getUri() || process.env.TEST_MONGODB_URI;
@@ -203,14 +239,20 @@ test('serverless mode handles Telegram webhooks, UTM attribution, IST formatting
       url: portfolioOrigin + '/',
       title: 'Natesh Portfolio',
       ipAddress: '192.0.2.1',
+      deviceInfo: {
+        platform: 'Linux', brands: [{ brand: 'Google Chrome', version: '130.0.6723.91' }],
+        screen: { width: 1920, height: 1080 }, viewport: { width: 1200, height: 800 },
+      },
       utm: { source: 'linkedin', medium: 'bio', campaign: 'hire2026' },
     },
   });
   assert.equal(trackRes.status, 204);
   assert.equal(sent.length, 2);
   assert.match(sent[1].text, /New visitor/);
-  assert.match(sent[1].text, /Coimbatore, India · Desktop · Chrome \(Linux\)/);
-  assert.match(sent[1].text, /Referrer — linkedin/);
+  assert.match(sent[1].text, /Coimbatore, India · Desktop/);
+  assert.match(sent[1].text, /OS — Linux \/ Unknown · Browser — Chrome \/ 130\.0\.6723\.91/);
+  assert.match(sent[1].text, /Screen — 1920×1080 · Viewport — 1200×800/);
+  assert.match(sent[1].text, /Referrer — linkedin \(Campaign\)/);
   assert.match(sent[1].text, /Campaign — bio \/ hire2026/);
   assert.match(sent[1].text, / IST$/);
   assert.match(sent[1].text, /Session — 1 page view · 0s observed/);

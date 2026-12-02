@@ -143,7 +143,7 @@ function Websites({ sites, refresh, openAnalytics }) {
         <div className="website-privacy">
           <span className="metric-icon blue"><Shield size={17}/></span>
           <div><h3 id={`ip-${site.trackingId}`}>Capture visitor IP addresses</h3>
-            <p className="muted">Display new IP addresses in Live visitors for up to 24 hours.</p></div>
+            <p className="muted">Display new IP addresses in Live visitors for up to one hour.</p></div>
           <input type="checkbox" role="switch" className="privacy-switch" aria-labelledby={`ip-${site.trackingId}`}
             checked={Boolean(site.collectIp)} disabled={busy}
             onChange={event => {

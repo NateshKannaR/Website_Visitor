@@ -263,7 +263,9 @@ async function commandText(command, arg, bot, now, key, defaultTimezone) {
 async function formatEvent({ page, site, types, returning, visitCount = 1, timestamp, heading }, preferences, key, timezone) {
   const location = [...new Set([page.city, page.region, countryLabel(page.country)].filter(Boolean))]
     .map(value => display(value, 45)).join(', ') || 'Unknown';
-  const os = page.os && page.os !== 'Unknown' ? ` (${display(page.os, 30)})` : '';
+  const info = page.intelligence || {};
+  const dimensions = size => size?.width && size?.height ? `${size.width}×${size.height}` : 'Unknown';
+  const versioned = (name, version) => [display(name, 32), display(version, 36)].join(' / ');
   const visits = returning && visitCount > 1 ? ` · ${visitCount >= 3 ? 'Frequent (' : ''}${count(visitCount)} visits${visitCount >= 3 ? ')' : ''}` : '';
   const campaign = [page.utmMedium, page.utmCampaign].filter(Boolean).map(value => display(value, 40)).join(' / ');
   const [session] = await Page.aggregate([
@@ -273,9 +275,13 @@ async function formatEvent({ page, site, types, returning, visitCount = 1, times
   const lines = [
     heading || types.map(type => notices[type]).join(' · '),
     `${display(site.name, 70)} · Visitor ${display(page.visitorId, 8)}${returning === undefined ? '' : ` (${returning ? 'returning' : 'new'})`}${visits}`,
-    `${location} · ${display(page.device, 24)} · ${display(page.browser, 32)}${os}`,
+    `${location} · ${display(page.device, 24)}`,
+    `Manufacturer — ${display(info.manufacturer, 32)} · Device name — ${display(info.commercialName, 45)}`,
+    `Model identifier — ${display(info.model, 45)}`,
+    `OS — ${versioned(page.os, info.osVersion)} · Browser — ${versioned(page.browser, info.browserVersion)}`,
+    `Screen — ${dimensions(info.screen)} · Viewport — ${dimensions(info.viewport)} (CSS px)`,
     `Page — ${display(pageLabel(page, site, preferences, key), 185)}`,
-    `Referrer — ${display(sourceDisplay(page), 80)}`,
+    `Referrer — ${display(sourceDisplay(page), 80)}${page.sourceType ? ` (${display(page.sourceType, 16)})` : ''}`,
   ];
   if (campaign) lines.push(`Campaign — ${campaign}`);
   if (session?.entry && session.last) {
@@ -326,7 +332,7 @@ async function pendingNotices(bot, now) {
 
   const recent = { telegramQueue: connection, enteredAt: { $gte: add(now, -day), $lte: now } };
   const pages = await Page.find(recent).sort(oldest).limit(batchSize)
-    .select('website visitorId sessionId url source utmSource utmMedium utmCampaign browser os device city region country enteredAt lastActivity').lean();
+    .select('website visitorId sessionId url source sourceType intelligence utmSource utmMedium utmCampaign browser os device city region country enteredAt lastActivity').lean();
   const events = [];
   const sessionsToTrack = new Map();
   if (!muted) {
@@ -370,7 +376,7 @@ async function pendingNotices(bot, now) {
   for (const session of sessions) {
     const site = preferences.sessionEnded && await getSite(session.website);
     const page = site && await Page.findOne(pageIdentity(session)).sort({ lastActivity: -1, enteredAt: -1 })
-      .select('website visitorId sessionId url source utmSource utmMedium utmCampaign browser os device city region country lastActivity').lean();
+      .select('website visitorId sessionId url source sourceType intelligence utmSource utmMedium utmCampaign browser os device city region country lastActivity').lean();
     if (!page || +now - +session.dueAt > day) {
       completed.push(session._id);
       continue;

@@ -59,11 +59,21 @@ For sites permitted to begin tracking immediately, omit `data-consent="required"
 
 Geography is optional. Provide a local MaxMind GeoLite2 City or GeoIP2 City MMDB via `GEOIP_DB`. Country, region, and city are approximate, subject to data coverage, and shown as Unknown when unavailable. Configure trusted proxy hops only when the application is directly reachable exclusively through the configured proxy chain.
 
+### Device Intelligence and portfolio disclosure
+
+The existing deferred tracker embed upgrades in place when the analytics backend is deployed. The portfolio at `https://nateshkannar.vercel.app/` already loads this embed. Keep its current website ID and defer attribute. Use `data-consent="required"` if your consent setup requires an affirmative choice and connect the consent callback above. Set `data-device-intelligence="false"` to skip the additional Client Hints and dimension collection while preserving the existing User-Agent analytics.
+
+The SDK requests only the model, platform version and browser version list, once while tracking is enabled. It sends screen and viewport sizes in CSS pixels on page events. After 120 ms, a stalled hint request falls back to available information. The backend uses the standard request User-Agent where hints are unavailable and stores the derived fields. Exact Apple models, many desktop manufacturers, and versions hidden by reduced User-Agents often display **Unknown**. The commercial-name mapping is deliberately limited. Traffic source metadata identifies campaign tags, external referrals, same-origin referrals and direct or unattributed visits. Existing source reports keep their grouping.
+
+Place the following disclosure in the portfolio’s privacy notice and make it accessible from the site. Adjust location, retention, and Telegram wording to match the actual deployment and describe any other analytics services separately.
+
+> Website Visitor measures page visits and session activity using random browser and session identifiers. It records page paths and titles, referring sites or campaign tags, and available browser, operating system, device model and display size information. The service processes IP addresses for rate limits and, if configured, approximate location. Optional IP storage is off by default and expires after one hour when enabled. If visitor alerts are enabled, selected visit details are sent to Telegram, which retains messages under its own policies. IP addresses are excluded from alerts. Your browser’s Global Privacy Control and Do Not Track preferences stop Website Visitor collection.
+
 ### View visitor IP addresses
 
 IP capture is off by default. In **Websites**, turn on **Capture visitor IP addresses** for a website where your visitor notice and consent setup cover this collection. The address observed by the server appears for new page views in the authenticated **Live visitors** table and the visitor details panel. Search by IP or select **Copy IP address** in the details panel.
 
-An address represents a network connection and may be shared or changed by a VPN, proxy, or carrier. Express supplies the observed address through the configured trusted proxy chain. Addresses expire after 24 hours independently of page analytics. Switching capture off hides current addresses and stops recording new ones. Turning it back on starts fresh collection. Captured addresses are visible only in the authenticated visitor view.
+An address represents a network connection and may be shared or changed by a VPN, proxy, or carrier. Express supplies the observed address through the configured trusted proxy chain. New addresses expire after one hour independently of page analytics. Previously recorded addresses keep their original expiration timestamps. Switching capture off hides current addresses and stops recording new ones. Turning it back on starts fresh collection. Captured addresses are visible only in the authenticated visitor view.
 
 ## Reading the metrics
 
@@ -129,7 +139,7 @@ A successful tracking insert marks the page for delivery in MongoDB. A worker po
 
 Bot tokens are encrypted with AES-256-GCM and are never returned by the settings API. Keep the encryption key separate from MongoDB backups. Reconnect each bot after rotating the key. **Disconnect** stops delivery for that connection, and replacing credentials requires a fresh pairing.
 
-Telegram receives the first eight characters of the anonymous visitor ID, approximate city, region and country when available, device, browser and OS, referrer or campaign attribution, and the measured session page views and activity duration. Session-ended alerts show both the last activity and the estimated ending time. Single-visitor alerts include a **View visitor** button that opens the visitor’s record in the dashboard after sign-in. Paths other than `/` use an opaque label unless explicitly listed under **Public page paths**. Only add exact routes that contain no personal information. Alerts omit page titles, query strings, fragments, and IP addresses. Telegram retains delivered messages under its own policies.
+Telegram receives the first eight characters of the anonymous visitor ID, approximate city, region and country when available, device class, manufacturer, model identifier and commercial name where available, browser and OS versions, screen and viewport dimensions, referrer or campaign attribution, and the measured session page views and activity duration. Session-ended alerts show both the last activity and the estimated ending time. Single-visitor alerts include a **View visitor** button that opens the visitor’s record in the dashboard after sign-in. Paths other than `/` use an opaque label unless explicitly listed under **Public page paths**. Only add exact routes that contain no personal information. Alerts omit page titles, query strings, fragments, and IP addresses. Telegram retains delivered messages under its own policies.
 
 
 ## Deploy on Vercel

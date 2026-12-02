@@ -11,7 +11,7 @@ import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { Server } from 'socket.io';
-import { UAParser } from 'ua-parser-js';
+import { deviceInput, identifyDevice } from './device-intelligence.js';
 import { Admin, Website, Page, VisitorAddress, TelegramBot, TelegramSession } from '../database/models.js';
 import { analytics, live, SESSION_MS } from './analytics.js';
 import { parseEncryptionKey, telegramRequest } from './telegram-api.js';
@@ -30,7 +30,7 @@ const utmInput = z.object({
 const trackEvent = z.object({
   type: z.enum(['page', 'heartbeat']), websiteId: z.uuid(), visitorId: z.uuid(), sessionId: z.uuid(), viewId: z.uuid(),
   url: z.string().max(2048).optional(), title: z.string().max(250).optional(), referrer: z.string().max(2048).optional(),
-  utm: utmInput,
+  utm: utmInput, deviceInfo: z.unknown().optional(),
 });
 const fail = (res, status, message) => res.status(status).json({ error: message });
 const cleanTag = value => typeof value === 'string' ? value.replace(/[^\w .:/+-]/g, '').trim().slice(0, 64) : '';
@@ -165,22 +165,25 @@ export async function createPlatform(config) {
     if (!url || url.origin !== site.origin) return fail(res, 400, 'The page origin must match the website.');
     const userAgent = req.get('user-agent') || '';
     if (/\bbot\b|crawler|spider|headlesschrome|previewbot/i.test(userAgent)) return res.sendStatus(204);
-    const ua = UAParser(userAgent);
+    const hints = deviceInput.safeParse(parsed.data.deviceInfo);
+    const device = identifyDevice(userAgent, hints.data);
     const source = httpUrl(referrer);
     const utmSource = cleanTag(utm?.source);
     const utmMedium = cleanTag(utm?.medium);
     const utmCampaign = cleanTag(utm?.campaign);
+    const external = source && source.origin !== site.origin;
+    const sourceType = utmSource || utmMedium || utmCampaign ? 'Campaign' :
+      external ? 'Referral' : source ? 'Internal' : 'Direct';
     const geo = geoLookup?.(req.ip, req) || {};
     const record = {
       ...filter, visitorId, sessionId,
       url: url.origin + cleanPath(url.pathname),
       title: (title || '').replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[redacted]'),
-      source: utmSource || (source && source.origin !== site.origin ? source.hostname : 'Direct'),
+      source: utmSource || (external ? source.hostname : 'Direct'), sourceType,
       ...(utmSource ? { utmSource } : {}),
       ...(utmMedium ? { utmMedium } : {}),
       ...(utmCampaign ? { utmCampaign } : {}),
-      browser: ua.browser.name || 'Unknown', os: ua.os.name || 'Unknown',
-      device: ua.device.type === 'tablet' ? 'Tablet' : ua.device.type === 'mobile' ? 'Mobile' : ua.device.type || 'Desktop',
+      ...device,
       country: geo.country, region: geo.region, city: geo.city,
       enteredAt: now, lastActivity: now, expiresAt: new Date(+now + retentionDays * 86_400_000),
     };
@@ -204,7 +207,7 @@ export async function createPlatform(config) {
             _id: inserted.upsertedId,
             collectionKey: site.ipCollectionKey,
             address,
-            expiresAt: new Date(+now + 86_400_000),
+            expiresAt: new Date(+now + 3_600_000),
           }).catch(() => console.error('Visitor address could not be stored.'));
         }
       }

@@ -15,6 +15,7 @@
   let timer;
   let generation = 0;
   let queue = Promise.resolve();
+  let clientHints;
 
   const optedOut = () => navigator.globalPrivacyControl === true || navigator.doNotTrack === '1';
   const uuid = () => crypto.randomUUID();
@@ -28,14 +29,52 @@
     } catch { visitor ||= uuid(); }
     return visitor;
   }
+  function readClientHints() {
+    const data = navigator.userAgentData;
+    if (!data) return {};
+    const { mobile, platform, brands } = data;
+    const low = { mobile, platform, brands };
+    if (typeof data.getHighEntropyValues !== 'function') return low;
+    // Bound the wait for analytics. Rendering and navigation never wait for hints.
+    return new Promise(resolve => {
+      const deadline = setTimeout(() => resolve(low), 120);
+      Promise.resolve().then(() => data.getHighEntropyValues(['model', 'platformVersion', 'fullVersionList']))
+        .then(values => resolve({ ...low, model: values.model, platformVersion: values.platformVersion,
+          brands: values.fullVersionList?.length ? values.fullVersionList : brands }))
+        .catch(() => resolve(low)).finally(() => clearTimeout(deadline));
+    });
+  }
+
+  function dimensions(width, height) {
+    if ([width, height].every(value => Number.isInteger(value) && value > 0 && value <= 32768)) return { width, height };
+  }
+
   function send(type, details = {}) {
     const consentVersion = generation;
-    const payload = JSON.stringify({ type, websiteId, visitorId: getVisitor(), sessionId: session, viewId: view, ...details });
-    queue = queue.then(() => {
+    const payload = { type, websiteId, visitorId: getVisitor(), sessionId: session, viewId: view, ...details };
+    const enrich = type === 'page' && script.dataset.deviceIntelligence !== 'false';
+    const screen = enrich ? dimensions(window.screen?.width, window.screen?.height) : undefined;
+    const viewport = enrich ? dimensions(window.innerWidth, window.innerHeight) : undefined;
+    queue = queue.then(async () => {
+      if (!allowed || optedOut() || consentVersion !== generation) return;
+      if (enrich) {
+        const hints = await (clientHints ||= Promise.resolve().then(readClientHints).catch(() => ({})));
+        const { mobile, platform, model, platformVersion, brands } = hints;
+        const validVersion = value => typeof value === 'string' && /^\d{1,6}(?:\.\d{1,6}){0,4}$/.test(value);
+        payload.deviceInfo = {
+          mobile: typeof mobile === 'boolean' ? mobile : undefined,
+          platform: ['Android', 'iOS', 'Windows', 'Linux', 'macOS', 'Chrome OS'].includes(platform) ? platform : undefined,
+          model: typeof model === 'string' ? model.slice(0, 80) : undefined,
+          platformVersion: validVersion(platformVersion) ? platformVersion : undefined,
+          brands: Array.isArray(brands) ? brands.filter(item => typeof item?.brand === 'string' &&
+            item.brand.length <= 40 && validVersion(item.version)).slice(0, 12).map(({ brand, version }) => ({ brand, version })) : undefined,
+          screen, viewport,
+        };
+      }
       if (!allowed || optedOut() || consentVersion !== generation) return;
       return fetch(endpoint, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        credentials: 'omit', keepalive: true, body: payload,
+        credentials: 'omit', keepalive: true, body: JSON.stringify(payload),
       });
     }).catch(() => {});
   }
@@ -110,6 +149,7 @@
         trackPage();
         timer = setInterval(tick, 15_000);
       } else {
+        clientHints = undefined;
         visitor = session = view = current = undefined;
         last = 0;
         try { localStorage.removeItem(key); sessionStorage.removeItem(key); } catch {}

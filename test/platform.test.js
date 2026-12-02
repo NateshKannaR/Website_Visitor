@@ -222,7 +222,7 @@ test('cross-origin tracker feeds scoped realtime and dashboard analytics', { tim
     const pricing = await Page.findOne({ viewId: payloads.at(-1).viewId }).lean();
     const savedAddress = await VisitorAddress.findById(pricing._id).select('+address').lean();
     assert.equal(savedAddress.address, '127.0.0.1');
-    assert.equal(+savedAddress.expiresAt - +pricing.enteredAt, 86_400_000);
+    assert.equal(+savedAddress.expiresAt - +pricing.enteredAt, 3_600_000);
     // A previous capture generation never reappears after collection is turned back on.
     assert.equal((await request(site, { cookie, method: 'PATCH', body: { collectIp: false } })).response.status, 200);
     assert.equal((await request(site + '/live', { cookie })).json.rows[0].ipAddress, undefined);
